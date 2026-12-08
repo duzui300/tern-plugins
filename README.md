@@ -6,9 +6,9 @@ A small collection of plugins for [Tern](https://stencil.so/tern), Stencil's Rus
 
 | Plugin | What it does | Status |
 | --- | --- | --- |
-| [Agent Sessions](plugins/agent-sessions/README.md) | Browse local Claude Code, Antigravity, Pi and omp session histories in a native canvas, resume them in one click, and tag them without touching the session files. | Available |
-| [NetEase](plugins/netease/README.md) | Now playing, cover art, play/pause, next and previous, and the app's own volume for the NetEase Cloud Music desktop client. No login. | Available (Windows) |
-| [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board with native-looking lanes, packed balanced columns, circular checkboxes and in-place `TODO.md` editing. | Available |
+| [Agent Sessions](plugins/agent-sessions/README.md) | Browse local Claude Code, Antigravity, Pi, omp and Carly session histories in a native block, resume or focus live panes, Quick Resume from the palette, and tag them cleanly. | Available |
+| [NetEase](plugins/netease/README.md) | Now playing, cover art, lyrics drawer, play/pause, next and previous, per-app volume, and widget-bar controls for the NetEase Cloud Music desktop client. No login. | Available (Windows) |
+| [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board with drag-and-drop lanes, balanced columns, a docked card inspector, live disk sync, and in-place `TODO.md` editing. | Available |
 
 ## Install
 
