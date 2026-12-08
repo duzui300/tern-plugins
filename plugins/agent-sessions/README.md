@@ -1,6 +1,6 @@
 # Agent Sessions
 
-A Tern canvas that turns the agent histories already on your machine into one searchable, resumable list.
+A Tern plugin block that unifies Claude Code, Antigravity, Pi, omp and Carly session histories into one fast, searchable manager with instant resume, live-agent tracking, widget-bar quick access and Carly integration.
 
 <p align="center">
   <img src="docs/session-manager.png" alt="Agent Sessions list" height="460" />
@@ -8,33 +8,32 @@ A Tern canvas that turns the agent histories already on your machine into one se
   <img src="docs/session-detail.png" alt="Session detail" height="460" />
 </p>
 
-Claude Code, Antigravity, Pi, omp and Carly each keep conversations in their own format and directory. Finding the one you want means remembering which tool, which project and which UUID. This plugin reads those stores, groups the sessions by agent, folder or tag, and resumes one with a click when the agent supports it.
-
 ## Features
 
-- Five adapters: Claude Code, Antigravity (IDE and CLI), Pi, omp and Carly.
-- Group by agent, folder or tag; filter by folder or tag; search titles, paths and tags.
-- Collapsible groups, collapsed by default, with expand-all/collapse-all.
-- Paged list: 80 rows per page with Previous/Next, so expanding a large history stays inside Tern's canvas limit.
-- Filter chips show the active folder, tag and search, with one Clear filters action.
-- Resume in a new Tern tab with the agent's own command, or copy the command; Claude Code and Antigravity resume with `--dangerously-skip-permissions` and omp with `--approval-mode=yolo`, so a resumed session does not stop at permission prompts.
-- Carly sessions cannot be resumed here; search, rename, tag, read, copy the path and delete them. Copy path puts the JSONL on the clipboard so another agent can continue the conversation.
-- Aliases and tags live in the plugin's own SQLite database. Session files are never written.
-- Hide noisy sessions, or delete one session from disk behind a two-step confirmation.
-- Select several sessions and delete them together, with the same permanent-delete confirmation.
-- Responsive layout: rows wrap and the action column stays aligned when the pane narrows.
+- **Native Tern block (`agent-sessions.manager`)**: opens in `font = "sans"` with keyboard navigation (`Up`/`Down`, `Enter`, `/`, `r`, `Escape`), a sticky dock with inline search, glass confirmation modals and a responsive side-by-side master-detail split when the pane is at least 110 columns wide.
+- **Instant recent view**: opens directly into expanded `Today`, `Yesterday`, `This Week` and `Older` groups with relative timestamps, 1-click grouping (`Recent | Agent | Folder | Tag`), segmented agent filter tabs (`All | Claude | Agy | omp | Pi | Carly`) and a 1-click **This folder** filter seeded from the focused pane.
+- **Fast streaming scan with persistent cache**: `scan.js --ndjson` streams sessions incrementally as each store finishes and caches `(mtimeMs, size)` metadata in `scan-cache.json` under `tern.plugin.data` so unchanged `.jsonl` files are not re-parsed.
+- **Live agent awareness**: active agent panes show a live status dot and a **Focus** button instead of spawning duplicates.
+- **Safe by default**:
+  - Resumed sessions default to **Safe resume** (permission prompts enabled). Toggle **Bypass permissions** in the dock to opt into skip-permission flags, persisted in `tern.kv`.
+  - Transcript Markdown renders with `run = false`, so code blocks in historical transcripts cannot execute on a single click.
+  - Permanent deletion runs behind a glass modal overlay that lists exact target paths, warns and guards against active or recently modified (<60 s) sessions, and removes batch targets in one `delete.js --batch` process.
+- **Quick Resume picker**: run **Quick resume agent session** (`plugin.agent-sessions.quick-resume`) from the palette to jump into live or recent sessions in under two seconds without opening the full panel.
+- **Widget bar card**: offers the `agent-sessions/recent` widget showing active/recent counts and a hover card of the latest 6 sessions with 1-click **Focus**, **Resume** or **Open** buttons.
+- **Carly integration**: provides request context plus `recent(limit?)`, `search(query, agent?)` and `transcript(agent, path)` exports so Carly can inspect past sessions or continue a conversation via **Continue in Carly**.
+- **Zero-spawn metadata in `tern.kv`**: aliases, tags, hidden flags and preferences live in `tern.kv` without touching agent session files. Existing `tags.db` files from v0.4.x migrate automatically on first launch via `tags.js export`.
 
 ## Where sessions come from
 
-| Agent | Session files | Resume command |
-| --- | --- | --- |
-| Claude Code | `~/.claude/projects/<project>/<id>.jsonl` | `claude --resume <id> --dangerously-skip-permissions` |
-| Antigravity | `~/.gemini/antigravity{,-cli}/conversation_summaries.db`, plus `brain/<id>/.system_generated/logs/transcript_full.jsonl` (IDE transcripts are chunked under `chunks/transcript_full/`) | `agy --conversation <id> --dangerously-skip-permissions` |
-| Pi | `~/.pi/agent/sessions/<project>/<time>_<id>.jsonl` | `pi --session <id>` |
-| omp | `~/.omp/agent/sessions/<project>/<time>_<id>.jsonl` | `omp --resume <id> --approval-mode=yolo` |
-| Carly | `%LOCALAPPDATA%\Tern\carly\main\sessions\<time>_<id>.jsonl` on Windows; `~/Library/Application Support/Tern/...` on macOS; `~/.local/share/Tern/...` on Linux | — (read-only) |
+| Agent | Session files | Safe resume command | Bypass resume command |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude/projects/<project>/<id>.jsonl` | `claude --resume <id>` | `claude --resume <id> --dangerously-skip-permissions` |
+| Antigravity | `~/.gemini/antigravity{,-cli}/conversation_summaries.db`, plus `brain/<id>/.system_generated/logs/transcript_full.jsonl` (or numeric chunks under `chunks/transcript_full/`) | `agy --conversation <id>` | `agy --conversation <id> --dangerously-skip-permissions` |
+| Pi | `~/.pi/agent/sessions/<project>/<time>_<id>.jsonl` | `pi --session <id>` | `pi --session <id>` |
+| omp | `~/.omp/agent/sessions/<project>/<time>_<id>.jsonl` | `omp --resume <id>` | `omp --resume <id> --approval-mode=yolo` |
+| Carly | `%LOCALAPPDATA%\Tern\carly\main\sessions\<time>_<id>.jsonl` on Windows; `~/Library/Application Support/Tern/...` on macOS; `~/.local/share/Tern/...` on Linux | Read-only (Open / Copy path / Continue in Carly) | Read-only |
 
-The plugin never writes to these files. Antigravity data is opened read-only through `node:sqlite`.
+Agent stores are opened read-only except during an explicitly confirmed delete.
 
 ## Install
 
@@ -42,66 +41,54 @@ The plugin never writes to these files. Antigravity data is opened read-only thr
 tern plugin install github.com/duzui300/tern-plugins/plugins/agent-sessions
 ```
 
-Or from a checkout:
+Or from a local checkout:
 
 ```sh
 tern plugin link plugins/agent-sessions
 tern plugin reload
+tern plugin list
 ```
 
-Requires Tern 0.9+ and Node.js 22.13+ (or 23.4+) for the built-in `node:sqlite` module. Without it the plugin still lists sessions, but tags and hidden state are unavailable and it shows a warning.
+Requires Tern 0.9+ and Node.js 22.13+ (or 23.4+) for built-in `node:sqlite`. Without `node:sqlite`, Claude Code, Pi, omp and Carly sessions still work while Antigravity sessions are skipped with a warning.
 
-## Use
+## Usage
 
-Run **Agent sessions** from the palette (`plugin.agent-sessions.open`).
+### Commands
 
-- **Toolbar**: filter by folder or tag, search, switch grouping (agent, folder, tag), expand/collapse all, show hidden sessions, rescan. Active filters appear as chips with a Clear filters action.
-- **Paging**: when the list is larger than 80 entries, Previous/Next page controls appear above the list. The status line shows the page number.
-- **Groups**: collapsed by default. Click a group header to expand or collapse it; the badge counts its sessions.
-- **Rows**: click a title to read the transcript. The icon buttons resume, copy the resume command, rename, edit tags, or hide/delete; rows without a resume command copy the transcript path instead.
-- **Select**: the toolbar's **Select** button enters batch mode; each row gets a checkbox, clicking a title toggles it, and **Select all** picks every session matching the current filter, including other pages and collapsed groups. **Delete selected…** asks once more, then removes those sessions from disk.
-- **Detail**: Back, Resume, Copy, Copy path, Rename, Tags; the transcript renders as Markdown. Copy path is available for every agent. Transcripts over 160 KB are truncated in the detail view with a note to use Copy path.
+- **Agent sessions** (`plugin.agent-sessions.open`): focuses an existing `agent-sessions.manager` pane (unparking it if needed) or opens a new block seeded with the focused pane's folder.
+- **Quick resume agent session** (`plugin.agent-sessions.quick-resume`): opens a native picker over live and recent sessions for immediate Focus or Resume.
 
-### Aliases and tags
+### Inside the Agent Sessions block
 
-Stored in `<Tern state>/plugin-data/agent-sessions/tags.db`, keyed by `agent` and session id. They never touch the session files and do not appear in the agents' own pickers.
+- **Navigate**: `Up`/`Down` (or `j`/`k`) move selection, `Enter` opens or resumes, `/` focuses the inline search bar, `r` rescans, `Escape` clears search or exits detail/select mode.
+- **Row actions**: each row shows one primary button (**Focus**, **Resume** or **Open**). Right-click any row for **Copy command**, **Copy path**, **Continue in Carly**, **Rename…**, **Edit tags…**, **Hide**/**Unhide** and **Delete…**.
+- **Batch delete**: click **Select** in the dock, pick rows (or **Select all**), then click **Delete selected…** to review targets in the modal overlay.
+- **Permission mode**: click **Safe resume** / **Bypass permissions** in the dock to toggle skip-permission flags for future resumes.
 
-- **Rename** changes the display name only.
-- **Tags** edits a comma-separated list; tags show as badges in the list and can be used as the grouping key or a filter.
+### Carly exports
 
-### Hide and delete
+Carly discovers these exports via `help("plugins.agent-sessions")`:
 
-- **Hide from this list** keeps the files. The eye button shows hidden sessions again, where they can be restored.
-- **Delete from disk...** asks once more, then removes the agent's files for that session: the JSONL and its companion directory for Claude/omp/Carly, the JSONL for Pi, or the conversation database, brain folder and summary rows for Antigravity. This cannot be undone, and the agent must not be using the session. In batch mode the same confirmation names the count and deletes each selected session in turn, reporting cleanup warnings separately from failures.
+- `plugins["agent-sessions"].recent(limit?)` returns the newest sessions with aliases and tags.
+- `plugins["agent-sessions"].search(query, agent?)` searches titles, aliases, folders and tags across stores.
+- `plugins["agent-sessions"].transcript(agent, path)` returns a Markdown transcript (capped at 160 KB) with inline tool-call summaries.
 
-## How it works
+## Architecture
 
-The plugin is a window-half Tern plugin. `window.luau` draws a `tern.canvas` panel and handles actions; file and SQLite work runs in small Node helpers through `tern.process.run`:
-
-- `scan.js` walks the five stores and prints a JSON array of `{agent, id, title, cwd, path, time}`. It reads a bounded head of each file and falls back to a full read only for small Claude sessions without a title, so a large history does not read every transcript in full. Sessions without a title are listed as untitled instead of being dropped. User content stored as an array of blocks (images, attachments) is read for its text blocks.
-- `transcript.js` renders one session to Markdown (`--agent`, `--path`, `--id`). User content arrays are read the same way, and output is capped at 160 KB to stay inside the canvas limit.
-- `tags.js` manages the SQLite sidecar for aliases, tags and hidden sessions (`get`, `set`, `hidden`, `hide`, `unhide`).
-- `delete.js` removes one session's files after confirmation and reports cleanup warnings separately from failures.
-
-To develop, link the directory and reload:
-
-```sh
-tern plugin link plugins/agent-sessions
-tern plugin reload
-```
-
-Editing `window.luau` needs a reload; the Node helpers are read on the next scan or action.
+- `host.luau`: defines the `agent-sessions.manager` block, streams `scan.js --ndjson`, manages inline search, master-detail layout, safe Markdown transcripts and modal batch deletes, and persists metadata in `tern.kv`.
+- `window.luau`: registers palette commands, `tern-agent-sessions://` link routing (named resume tabs with missing-folder fallback, OS-aware shell quoting for copy, native rename/tag prompts, Carly handoff), debounced live-agent tracking, the `recent` widget-bar card and Carly exports.
+- `styles/sessions.css`: surface-scoped styles using Tern theme variables.
+- `scan.js`: scans the five stores, normalizes Windows drive casing, reads both head and tail for late-appended titles, caches `(mtimeMs, size)` metadata in `scan-cache.json`, and supports both JSON array and `--ndjson` output.
+- `transcript.js`: renders transcripts to Markdown with fence-safe truncation at 8 KB per message and 160 KB total, inline tool-call summaries, numeric Antigravity chunk sorting and tail reading for transcripts over 8 MB.
+- `delete.js`: deletes single sessions (argv) or batch lists (`--batch` JSON stdin), cleans both Antigravity roots (`antigravity` and `antigravity-cli`), and skips `conversation_summaries` DB removal if disk deletion fails.
+- `tags.js`: read-only migration helper (`tags.js export`) that imports legacy `tags.db` entries into `tern.kv` once.
 
 ## Limitations
 
-- Session formats are the agents' own, not public APIs. A format change can break an adapter. Parsers tolerate missing fields and skip unreadable files.
-- Antigravity conversations without a transcript show their summary title and no messages.
-- The detail view truncates a transcript after 160 KB to stay inside Tern's canvas limit. Use Copy path to read the whole file.
-- Lists are paged at 80 entries. Select all still applies to every session matching the current filter, not just the visible page.
-- Without a Node build that provides `node:sqlite`, Antigravity sessions are not listed and tags and hidden state do not persist. The plugin shows a warning.
-- If `agents.auto_acp` intercepts `claude` or `agy`, `--resume` may not pass through. Add the id to `agents.keep_tui`, or use Copy, to resume in the native interface.
-- omp companion files without `.jsonl` are not listed; some are access-restricted while omp is running.
-- Carly keeps one JSONL per conversation under Tern's own data directory; deleting the conversation that is currently open can fail on Windows while the chat holds the file.
+- Agent session formats are internal to each tool and can change across releases. Parsers tolerate malformed lines and skip unreadable files.
+- Antigravity conversations without a `.system_generated` transcript show their summary title and no messages.
+- Transcripts are capped at 8 KB per message and 160 KB total in the viewer (with automatic fence closing). Use **Copy path** to open the full raw file.
+- Deleting a session whose files are currently locked by a running agent fails safely without removing the summary database row.
 
 ## License
 

@@ -1,49 +1,75 @@
 #!/usr/bin/env node
 'use strict';
+const fs = require('fs');
 const path = require('path');
 
+const cmd = process.argv[2] || 'export';
+const data = process.env.TERN_PLUGIN_DATA || process.cwd();
+const dbPath = path.join(data, 'tags.db');
+
+function emptyFor(c) {
+  if (c === 'get') return {};
+  if (c === 'hidden') return [];
+  return { aliases_tags: {}, hidden: {} };
+}
+
+if (cmd !== 'export' && cmd !== 'get' && cmd !== 'hidden') {
+  process.stderr.write('usage: tags.js export | get | hidden\n');
+  process.exit(2);
+}
+
+if (!fs.existsSync(dbPath)) {
+  process.stdout.write(JSON.stringify(emptyFor(cmd)));
+  process.exit(0);
+}
+
 let DatabaseSync;
-try { ({ DatabaseSync } = require('node:sqlite')); }
-catch {
-  process.stderr.write('node:sqlite is unavailable; tags and hidden state need Node.js 22.13 or newer.\n');
+try {
+  ({ DatabaseSync } = require('node:sqlite'));
+} catch {
+  process.stderr.write('node:sqlite is unavailable; legacy tags.db export requires Node.js 22.13 or newer.\n');
   process.exit(1);
 }
 
-const data = process.env.TERN_PLUGIN_DATA || process.cwd();
-const db = new DatabaseSync(path.join(data, 'tags.db'));
-db.exec('pragma busy_timeout = 3000');
-db.exec('create table if not exists tags (agent text not null, id text not null, alias text, tags text, primary key (agent, id))');
-db.exec('create table if not exists hidden (agent text not null, id text not null, primary key (agent, id))');
+let db;
+try {
+  db = new DatabaseSync(dbPath, { readOnly: true });
+  const aliasesTags = {};
+  const hiddenMap = {};
+  const hiddenList = [];
 
-const [cmd, agent, id, alias, tags] = process.argv.slice(2);
+  try {
+    for (const r of db.prepare('select agent, id, alias, tags from tags').all()) {
+      let parsedTags = [];
+      try {
+        const arr = JSON.parse(r.tags || '[]');
+        if (Array.isArray(arr)) parsedTags = arr.map(String).filter(Boolean);
+      } catch {}
+      const alias = String(r.alias || '').trim();
+      if (alias !== '' || parsedTags.length > 0) {
+        aliasesTags[r.agent + ':' + r.id] = { alias, tags: parsedTags };
+      }
+    }
+  } catch {}
 
-if (cmd === 'get') {
-  const o = {};
-  for (const r of db.prepare('select agent, id, alias, tags from tags').all()) {
-    let t = [];
-    try { t = JSON.parse(r.tags || '[]'); } catch {}
-    o[r.agent + ':' + r.id] = { alias: r.alias || '', tags: t };
-  }
-  process.stdout.write(JSON.stringify(o));
-} else if (cmd === 'set') {
-  if (String(alias || '').trim() === '' && (!tags || tags === '[]')) {
-    db.prepare('delete from tags where agent = ? and id = ?').run(agent, id);
+  try {
+    for (const r of db.prepare('select agent, id from hidden').all()) {
+      const k = r.agent + ':' + r.id;
+      hiddenMap[k] = true;
+      hiddenList.push(k);
+    }
+  } catch {}
+
+  if (cmd === 'get') {
+    process.stdout.write(JSON.stringify(aliasesTags));
+  } else if (cmd === 'hidden') {
+    process.stdout.write(JSON.stringify(hiddenList));
   } else {
-    db.prepare('insert into tags (agent, id, alias, tags) values (?, ?, ?, ?) on conflict(agent, id) do update set alias = excluded.alias, tags = excluded.tags')
-      .run(agent, id, alias || '', tags || '[]');
+    process.stdout.write(JSON.stringify({ aliases_tags: aliasesTags, hidden: hiddenMap }));
   }
-  process.stdout.write('ok');
-} else if (cmd === 'hidden') {
-  const list = db.prepare('select agent, id from hidden').all().map(r => r.agent + ':' + r.id);
-  process.stdout.write(JSON.stringify(list));
-} else if (cmd === 'hide') {
-  db.prepare('insert or ignore into hidden (agent, id) values (?, ?)').run(agent, id);
-  process.stdout.write('ok');
-} else if (cmd === 'unhide') {
-  db.prepare('delete from hidden where agent = ? and id = ?').run(agent, id);
-  process.stdout.write('ok');
-} else {
-  process.stderr.write('usage:  tags.js get | set <agent> <id> <alias> <tags-json>');
-  process.exit(2);
+} catch (e) {
+  process.stderr.write(String((e && e.message) || e) + '\n');
+  process.exit(1);
+} finally {
+  try { if (db) db.close(); } catch {}
 }
-db.close();

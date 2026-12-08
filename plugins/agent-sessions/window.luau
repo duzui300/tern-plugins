@@ -1,46 +1,83 @@
--- Agent Sessions: browse Claude Code / Antigravity / Pi / omp / Carly history.
--- Aliases and tags live in this plugin's own SQLite; session files are never written.
-
-local ui = tern.ui
 local DIR = tern.plugin.dir
+local DATA_DIR = tern.plugin.data
+local BLOCK_KIND = "agent-sessions.manager"
+local LINK_PREFIX = "tern-agent-sessions://"
+local SAFE_ID = "^[%w%-_%.]+$"
+local RECENT_CACHE_MAX = 40
 
-local S = {
-	rows = {},
-	tags = {},
-	collapsed = {},
-	hidden = {},
-	show_hidden = false,
-	filter = { agent = nil, folder = nil, tag = nil, q = nil },
-	group = "agent",
-	detail = nil,
-	transcript = nil,
-	selecting = false,
-	selected = {},
-	loading = false,
-	pane = nil,
-	scanning = false,
-	page = 0,
-	warned = {},
-	render_error = nil,
+local AGENT_LABEL = {
+	claude = "Claude",
+	antigravity = "Agy",
+	omp = "omp",
+	pi = "Pi",
+	carly = "Carly",
 }
 
-local AGENT_ORDER = { claude = 1, antigravity = 2, omp = 3, pi = 4, carly = 5 }
-local PAGE_SIZE = 80
-local SAFE_ID = "^[%w%-_%.]+$"
+local cached_recent: { any } = {}
+local cached_aliases_tags: { [string]: any } = {}
+local cached_live: { [string]: any } = {}
+local cached_live_json = ""
+local sync_timer: TimerHandle? = nil
 
-local function trim(s)
-	return (s or ""):match("^%s*(.-)%s*$")
+local function trim(s: string?): string
+	return (s or ""):match("^%s*(.-)%s*$") or ""
 end
 
-local function cut_chars(t, maxc)
-	t = t or ""
-	if utf8.len(t) <= maxc then return t end
-	local off = utf8.offset(t, maxc + 1)
-	if not off then return t end
-	return t:sub(1, off - 1) .. "…"
+local function normalize_path(p: string?): string
+	if type(p) ~= "string" or p == "" then return "" end
+	local s = trim(p)
+	if s == "" then return "" end
+	local drive, rest = s:match("^([a-zA-Z]):([\\/].*)$")
+	if drive and rest then
+		rest = rest:gsub("/", "\\")
+		while #rest > 1 and rest:sub(-1) == "\\" do
+			rest = rest:sub(1, -2)
+		end
+		return drive:upper() .. ":" .. rest
+	end
+	if tern.runtime.os == "windows" then
+		s = s:gsub("/", "\\")
+		while #s > 1 and s:sub(-1) == "\\" and s:sub(-2) ~= ":\\" do
+			s = s:sub(1, -2)
+		end
+	else
+		while #s > 1 and s:sub(-1) == "/" do
+			s = s:sub(1, -2)
+		end
+	end
+	return s
 end
 
-local function agent_icon(a)
+local function cut_chars(t: string?, maxc: number): string
+	local s = t or ""
+	local ok, n = pcall(utf8.len, s)
+	if not ok or not n or n <= maxc then return s end
+	local off = utf8.offset(s, maxc + 1)
+	if not off then return s end
+	return s:sub(1, off - 1) .. "…"
+end
+
+local function safe_id(id: any): string?
+	if type(id) == "string" and id ~= "" and id ~= "." and id ~= ".." and id:match(SAFE_ID) then
+		return id
+	end
+	return nil
+end
+
+local function key_of(s: any): string
+	return (s.agent or "") .. ":" .. (s.id or "")
+end
+
+local function short_cwd(cwd: string?): string
+	if not cwd or cwd == "" then return "" end
+	return cwd:match("[^\\/]+$") or cwd
+end
+
+local function home_dir(): string
+	return tern.getenv("USERPROFILE") or tern.getenv("HOME") or ""
+end
+
+local function agent_icon(a: string): string
 	if a == "claude" then return "app-claude" end
 	if a == "pi" then return "pi-mark" end
 	if a == "omp" then return "app-omp" end
@@ -49,928 +86,537 @@ local function agent_icon(a)
 	return "puzzle"
 end
 
-local function key_of(s)
-	return s.agent .. ":" .. s.id
+local function format_ago(ms: number?): string
+	if not ms or ms <= 0 then return "" end
+	local ok, text = pcall(tern.i18n.ago, math.floor(ms / 1000), { form = "compact" })
+	if ok and type(text) == "string" then return text end
+	return ""
 end
 
-local function tags_of(s)
-	return S.tags[key_of(s)] or { alias = "", tags = {} }
+local function kv_table(key: string): { [string]: any }
+	local ok, v = pcall(tern.kv.get, key)
+	if ok and type(v) == "table" then return v end
+	return {}
 end
 
-local function label_of(s)
-	local a = tags_of(s).alias
-	if a and trim(a) ~= "" then return a end
-	local title = s.title or ""
-	if trim(title) == "" then return "(untitled)" end
-	return title
+local function reload_caches()
+	local ok_r, rec = pcall(tern.kv.get, "recent_sessions")
+	cached_recent = (ok_r and type(rec) == "table") and rec or {}
+	cached_aliases_tags = kv_table("aliases_tags")
+	cached_live = kv_table("live_agents")
 end
 
-local function short_title(s)
-	local t = (s or ""):gsub("%s+", " ")
-	t = t:match("^%s*(.-)%s*$")
-	if t == "" then return "(untitled)" end
-	local words, n = {}, 0
-	for w in t:gmatch("%S+") do
-		n = n + 1
-		words[#words + 1] = w
-		if n >= 8 then break end
+local function display_title_of(s: any): string
+	local entry = cached_aliases_tags[key_of(s)]
+	if type(entry) == "table" and type(entry.alias) == "string" and trim(entry.alias) ~= "" then
+		return trim(entry.alias)
 	end
-	local out = table.concat(words, " ")
-	local truncated = out ~= t
-	if utf8.len(out) > 44 then
-		local off = utf8.offset(out, 45)
-		if off then out = out:sub(1, off - 1) end
-		truncated = true
+	if type(s.title) == "string" and trim(s.title) ~= "" then
+		return trim(s.title)
 	end
-	if truncated then out = out .. "…" end
-	return out
+	return "(untitled)"
 end
 
-local function split_key(k)
-	local a, id = k:match("^([^:]+):(.+)$")
-	return a, id
+local function bypass_enabled(): boolean
+	local prefs = kv_table("prefs")
+	return prefs.bypass_permissions == true
 end
 
-local function find_session(k)
-	local a, id = split_key(k)
-	if not a then return nil end
-	for _, s in ipairs(S.rows) do
-		if s.agent == a and s.id == id then return s end
+local function resume_cmd(agent: string, id: string, bypass: boolean): string?
+	local sid = safe_id(id)
+	if not sid then return nil end
+	if agent == "claude" then
+		return bypass and ("claude --resume " .. sid .. " --dangerously-skip-permissions") or ("claude --resume " .. sid)
+	elseif agent == "antigravity" then
+		return bypass and ("agy --conversation " .. sid .. " --dangerously-skip-permissions") or ("agy --conversation " .. sid)
+	elseif agent == "omp" then
+		return bypass and ("omp --resume " .. sid .. " --approval-mode=yolo") or ("omp --resume " .. sid)
+	elseif agent == "pi" then
+		return "pi --session " .. sid
 	end
 	return nil
 end
 
-local function short_cwd(s)
-	if not s.cwd or s.cwd == "" then return "" end
-	return s.cwd:match("[^\\/]+$") or s.cwd
-end
-
--- Resume commands start with approvals already answered: Claude Code bypasses the
--- permission prompts, and Antigravity and omp run in their full bypass mode, so a
--- resumed session behaves like the agents launched from Tern here.
-local function safe_id(id)
-	if type(id) == "string" and id ~= "" and id ~= "." and id ~= ".." and id:match(SAFE_ID) then return id end
-	return nil
-end
-
-local function resume_cmd(s)
-	local id = safe_id(s.id)
-	if not id then return nil end
-	if s.agent == "claude" then return "claude --resume " .. id .. " --dangerously-skip-permissions" end
-	if s.agent == "pi" then return "pi --session " .. id end
-	if s.agent == "omp" then return "omp --resume " .. id .. " --approval-mode=yolo" end
-	if s.agent == "antigravity" then return "agy --conversation " .. id .. " --dangerously-skip-permissions" end
-	return nil
-end
-
-local function matches(s)
-	if S.hidden[key_of(s)] and not S.show_hidden then return false end
-	local f = S.filter
-	if f.agent and s.agent ~= f.agent then return false end
-	if f.folder and s.cwd ~= f.folder then return false end
-	local t = tags_of(s)
-	if f.tag then
-		local hit = false
-		for _, x in ipairs(t.tags or {}) do
-			if x == f.tag then hit = true; break end
-		end
-		if not hit then return false end
-	end
-	if f.q and f.q ~= "" then
-		local hay = ((t.alias or "") .. " " .. (s.title or "") .. " " .. (s.cwd or "") .. " " .. table.concat(t.tags or {}, " ")):lower()
-		if not hay:find(f.q:lower(), 1, true) then return false end
-	end
-	return true
-end
-
-local function group_of(s)
-	if S.group == "folder" then
-		return (s.cwd and s.cwd ~= "") and s.cwd or "(no folder)"
-	end
-	if S.group == "tag" then
-		local t = tags_of(s).tags
-		if t and #t > 0 then return t[1] end
-		return "(untagged)"
-	end
-	return s.agent
-end
-
-local function group_label(g)
-	if g == "(no folder)" or g == "(untagged)" then return g end
-	if g:find("[\\/]") then
-		local parts = {}
-		for seg in g:gmatch("[^\\/]+") do parts[#parts + 1] = seg end
-		if #parts > 2 then
-			return "…\\" .. parts[#parts - 1] .. "\\" .. parts[#parts]
-		end
-	end
-	return cut_chars(g, 52)
-end
-
-local function action_button(icon, label, act)
-	return ui.button(nil, { icon = icon, title = label, size = "sm", actions = { click = act } })
-end
-
-local function warn_once(cx, key, level, text, sub)
-	if S.warned[key] then return end
-	S.warned[key] = true
-	cx:toast(level, text, sub)
-end
-
-local function selected_count()
-	local n = 0
-	for _ in pairs(S.selected) do n = n + 1 end
-	return n
-end
-
-local function clear_selection()
-	S.selected = {}
-end
-
-local function select_box(s)
-	local k = key_of(s)
-	local on = S.selected[k] == true
-	return ui.button(nil, {
-		icon = on and "check" or "box",
-		title = on and "Deselect" or "Select",
-		size = "sm",
-		variant = "quiet",
-		on = on,
-		actions = { click = "mark:" .. k },
-	})
-end
-
-local function with_props(node, props)
-	node.p = node.p or {}
-	for k, v in pairs(props) do
-		node.p[k] = v
-	end
-	return node
-end
-
-local function meta_row(s)
-	local t = tags_of(s)
-	local nodes = {}
-	local c = short_cwd(s)
-	if c ~= "" then
-		nodes[#nodes + 1] = ui.text({ ui.span(c, "muted") })
-	end
-	if label_of(s) == "(untitled)" and s.id and s.id ~= "" then
-		nodes[#nodes + 1] = ui.text({ ui.span(s.id:sub(1, 8), "muted") })
-	end
-	local shown = 0
-	for _, tag in ipairs(t.tags or {}) do
-		if shown >= 3 then
-			nodes[#nodes + 1] = ui.badge("+" .. tostring(#t.tags - 3))
-			break
-		end
-		nodes[#nodes + 1] = ui.badge("#" .. cut_chars(tag, 16))
-		shown = shown + 1
-	end
-	if #nodes == 0 then
-		nodes[1] = ui.text({ ui.span(" ", "muted") })
-	end
-	return ui.node("row", { gap = "xs", wrap = true }, nodes)
-end
-
-local function group_open(g)
-	return S.collapsed[g] == false
-end
-
-local function group_head(g, n)
-	local icon = "folder"
-	if S.group == "agent" then
-		icon = agent_icon(g)
-	elseif S.group == "tag" then
-		icon = "tag"
-	end
-	local row = ui.node("row", { gap = "sm", align = "center", wrap = true }, {
-		ui.node("icon", { name = group_open(g) and "chev" or "chev-r" }),
-		ui.node("icon", { name = icon }),
-		ui.text({ ui.span(group_label(g), "strong") }),
-		ui.badge(tostring(n)),
-	})
-	return ui.node("col", { gap = "xs" }, {
-		with_props(row, { actions = { click = "group:" .. g } }),
-		ui.rule(),
-	})
-end
-
-local function session_actions(s)
-	local acts = {}
-	local cmd = resume_cmd(s)
-	if cmd then
-		acts[#acts + 1] = action_button("play", "Resume this session", "resume:" .. key_of(s))
-		acts[#acts + 1] = action_button("copy", "Copy the resume command", "copy:" .. key_of(s))
-	elseif s.path and s.path ~= "" then
-		acts[#acts + 1] = action_button("copy", "Copy the transcript path", "copy:" .. key_of(s))
-	end
-	acts[#acts + 1] = action_button("pen", "Rename", "rename:" .. key_of(s))
-	acts[#acts + 1] = action_button("tag", "Edit tags", "tag:" .. key_of(s))
-	acts[#acts + 1] = S.hidden[key_of(s)] and action_button("eye", "Restore to list", "restore:" .. key_of(s)) or action_button("trash", "Hide or delete", "delete:" .. key_of(s))
-	return acts
-end
-
-local function session_row(s)
-	local k = key_of(s)
-	local kids = {}
-	if S.selecting then
-		kids[#kids + 1] = select_box(s)
-	end
-	kids[#kids + 1] = ui.node("icon", { name = agent_icon(s.agent) })
-	kids[#kids + 1] = ui.node("col", { gap = "xs", grow = 1, shrink = 1, min = { w = 0 } }, {
-		with_props(ui.text(short_title(label_of(s))), {
-			title = label_of(s),
-			actions = { click = (S.selecting and "mark:" or "select:") .. k },
-		}),
-		meta_row(s),
-	})
-	if not S.selecting then
-		kids[#kids + 1] = ui.node("row", { gap = "xs", shrink = 0, basis = "content" }, session_actions(s))
-	end
-	return ui.node("row", { key = k, gap = "sm", align = "start" }, kids)
-end
-
-local function toolbar(all_open)
-	if S.selecting then
-		local chosen = selected_count()
-		local total = 0
-		for _, s in ipairs(S.rows) do
-			if matches(s) then total = total + 1 end
-		end
-		local all = total > 0 and chosen >= total
-		local nodes = {
-			ui.button("Done", { size = "sm", variant = "quiet", icon = "x", actions = { click = "select-mode" } }),
-			ui.button(all and "Clear all" or "Select all", { size = "sm", icon = "list-checks", actions = { click = "select-all" } }),
-		}
-		if chosen > 0 then
-			nodes[#nodes + 1] = ui.text({ ui.span(tostring(chosen) .. " selected", "accent") })
-		end
-		nodes[#nodes + 1] = ui.button("Delete selected…", {
-			size = "sm", variant = "danger", icon = "trash",
-			disabled = chosen == 0, actions = { click = "delete-selected" },
-		})
-		return ui.node("row", { gap = "sm", wrap = true }, nodes)
-	end
-	return ui.node("row", { gap = "sm", wrap = true }, {
-		action_button("folder", "Filter by folder", "pick:folder"),
-		action_button("tag", "Filter by tag", "pick:tag"),
-		action_button("search", "Search", "pick:search"),
-		ui.button("Group: " .. S.group, { size = "sm", actions = { click = "group" } }),
-		action_button(all_open and "shrink" or "expand", all_open and "Collapse all" or "Expand all", "toggle-all"),
-		action_button(S.show_hidden and "eye" or "eye-off", "Show hidden sessions", "toggle-hidden"),
-		action_button("repeat", "Rescan", "rescan"),
-		action_button("list-checks", "Select sessions", "select-mode"),
-	})
-end
-
-local function filter_summary()
-	local chips = {}
-	if S.filter.folder then
-		chips[#chips + 1] = ui.badge("folder: " .. cut_chars(S.filter.folder, 36))
-	end
-	if S.filter.tag then
-		chips[#chips + 1] = ui.badge("#" .. cut_chars(S.filter.tag, 24))
-	end
-	if S.filter.q then
-		chips[#chips + 1] = ui.badge('"' .. cut_chars(S.filter.q, 24) .. '"')
-	end
-	if #chips == 0 then return nil end
-	chips[#chips + 1] = ui.button("Clear filters", {
-		size = "sm", variant = "quiet", icon = "x", actions = { click = "clear-filters" },
-	})
-	return ui.node("row", { gap = "xs", wrap = true, align = "center" }, chips)
-end
-
-local function build_list()
-	local items = {}
-	for _, s in ipairs(S.rows) do
-		if matches(s) then items[#items + 1] = s end
-	end
-
-	local groups, order = {}, {}
-	for _, s in ipairs(items) do
-		local g = group_of(s)
-		if not groups[g] then
-			groups[g] = {}
-			order[#order + 1] = g
-		end
-		table.insert(groups[g], s)
-	end
-	if S.group == "agent" then
-		table.sort(order, function(a, b) return (AGENT_ORDER[a] or 9) < (AGENT_ORDER[b] or 9) end)
-	else
-		table.sort(order)
-	end
-
-	local entries = {}
-	for _, g in ipairs(order) do
-		entries[#entries + 1] = { head = g, n = #groups[g] }
-		if group_open(g) then
-			for _, s in ipairs(groups[g]) do
-				entries[#entries + 1] = { row = s }
-			end
-		end
-	end
-	local pages = math.max(1, math.ceil(#entries / PAGE_SIZE))
-	local page = math.min(S.page or 0, pages - 1)
-	S.page = page
-	local from = page * PAGE_SIZE + 1
-	local to = math.min(#entries, from + PAGE_SIZE - 1)
-
-	local hidden_count = 0
-	for _ in pairs(S.hidden) do hidden_count = hidden_count + 1 end
-	local status
-	if S.selecting then
-		status = { ui.span(tostring(selected_count()), "strong num"), ui.span(" selected  ·  " .. tostring(#items) .. " shown", "muted") }
-	else
-		status = { ui.span(tostring(#items), "strong num"), ui.span(" sessions", "muted") }
-		if hidden_count > 0 and not S.show_hidden then
-			status[#status + 1] = ui.span("  ·  " .. hidden_count .. " hidden", "muted")
-		end
-	end
-	if pages > 1 then
-		status[#status + 1] = ui.span("  ·  page " .. tostring(page + 1) .. "/" .. tostring(pages), "muted")
-	end
-
-	local any_open = false
-	for _, g in ipairs(order) do
-		if group_open(g) then
-			any_open = true
-			break
-		end
-	end
-	local kids = { toolbar(any_open), ui.text(status) }
-	local summary = filter_summary()
-	if summary then kids[#kids + 1] = summary end
-	if pages > 1 then
-		kids[#kids + 1] = ui.node("row", { gap = "sm", align = "center" }, {
-			action_button("arrow-left", "Previous page", "page-prev"),
-			ui.text({ ui.span("Page " .. tostring(page + 1) .. " of " .. tostring(pages), "muted") }),
-			action_button("arrow-right", "Next page", "page-next"),
-		})
-	end
-	kids[#kids + 1] = ui.rule()
-
-	if #items == 0 then
-		kids[#kids + 1] = ui.node("empty", { icon = "search", title = "No sessions", text = "Try another filter or rescan." })
-		return ui.node("col", { gap = "lg" }, kids)
-	end
-
-	local block = {}
-	if entries[from] and entries[from].row then
-		local g = group_of(entries[from].row)
-		block[#block + 1] = group_head(g, #groups[g])
-	end
-	for i = from, to do
-		local e = entries[i]
-		if e.head then
-			block[#block + 1] = group_head(e.head, e.n)
-		else
-			block[#block + 1] = session_row(e.row)
-			if i < to and entries[i + 1] and entries[i + 1].row then
-				block[#block + 1] = ui.rule()
-			end
-		end
-	end
-	kids[#kids + 1] = ui.node("col", { gap = "xs" }, block)
-	return ui.node("col", { gap = "lg" }, kids)
-end
-
-local function build_detail()
-	local s = S.detail
-	local t = tags_of(s)
-	local head = ui.node("row", { gap = "sm", wrap = true, align = "center" }, {
-		ui.node("icon", { name = agent_icon(s.agent) }),
-		action_button("arrow-left", "Back", "back"),
-		with_props(ui.text({ ui.span(short_title(label_of(s)), "title") }), {
-			grow = 1,
-			shrink = 1,
-			min = { w = 0 },
-			title = label_of(s),
-		}),
-		ui.badge(s.agent),
-	})
-	local buttons = {}
-	local cmd = resume_cmd(s)
-	if cmd then
-		buttons[#buttons + 1] = ui.button("Resume", { size = "sm", variant = "primary", actions = { click = "resume:" .. key_of(s) } })
-		buttons[#buttons + 1] = ui.button("Copy", { size = "sm", variant = "quiet", actions = { click = "copy:" .. key_of(s) } })
-	end
-	if s.path and s.path ~= "" then
-		buttons[#buttons + 1] = ui.button("Copy path", { size = "sm", variant = "quiet", actions = { click = "copypath:" .. key_of(s) } })
-	end
-	buttons[#buttons + 1] = ui.button("Rename", { size = "sm", variant = "quiet", actions = { click = "rename:" .. key_of(s) } })
-	buttons[#buttons + 1] = ui.button("Tags", { size = "sm", variant = "quiet", actions = { click = "tag:" .. key_of(s) } })
-	local actions = ui.node("row", { gap = "sm", wrap = true }, buttons)
-	local meta_nodes = { ui.text({ ui.span(s.cwd or "?", "muted") }) }
-	for _, tag in ipairs(t.tags or {}) do
-		meta_nodes[#meta_nodes + 1] = ui.badge("#" .. cut_chars(tag, 16))
-	end
-	local meta = ui.node("row", { gap = "xs", wrap = true }, meta_nodes)
-	local body
-	if S.loading then
-		body = ui.text({ ui.span("Loading transcript…", "muted") })
-	else
-		body = ui.md(S.transcript or "_(no messages)_")
-	end
-	local kids = { head, ui.rule(), actions }
-	if s.agent == "carly" then
-		kids[#kids + 1] = ui.text({ ui.span("Carly transcripts can't be resumed here. Copy path puts the JSONL file on the clipboard so another agent can pick the conversation up.", "muted") })
-	end
-	kids[#kids + 1] = meta
-	kids[#kids + 1] = ui.rule()
-	kids[#kids + 1] = body
-	return ui.node("col", { gap = "sm" }, kids)
-end
-
-local function render(cx)
-	if not S.pane then return end
-	local v = S.detail and build_detail() or build_list()
-	local ok, err = pcall(function()
-		cx.canvas:set(S.pane, { view = v })
-	end)
-	if ok then
-		S.render_error = nil
-		return
-	end
-	local alive = false
-	pcall(function()
-		alive = cx.canvas:get(S.pane) ~= nil
-	end)
-	if not alive then
-		S.pane = nil
-		return
-	end
-	local message = tostring(err):sub(1, 200)
-	if S.render_error ~= message then
-		S.render_error = message
-		cx:toast("error", "Agent Sessions: could not render", message)
-	end
-end
-
-local function run_node(argv, timeout, cb)
-	local full = { "node", DIR .. "/" .. argv[1] }
-	for i = 2, #argv do
-		full[#full + 1] = argv[i]
-	end
-	local ok, err = pcall(function()
-		tern.process.run(full, { timeout_ms = timeout or 30000 }, cb)
-	end)
-	return ok, err
-end
-
-local function load_tags(cx, then_)
-	local function done(cx2)
-		local ok2, e2 = run_node({ "tags.js", "hidden" }, 10000, function(r2, cx3)
-			if r2.status == 0 then
-				local ok3, list = pcall(tern.json.decode, r2.stdout)
-				if ok3 and type(list) == "table" then
-					local set = {}
-					for _, k in ipairs(list) do set[k] = true end
-					S.hidden = set
-				end
-			else
-				warn_once(cx3, "tags:sqlite", "error", "Agent Sessions: tags unavailable", (r2.stderr or ""):sub(1, 200))
-			end
-			if then_ then then_(cx3) end
-		end)
-		if not ok2 then
-			if then_ then then_(cx2) end
-		end
-	end
-	local ok, err = run_node({ "tags.js", "get" }, 10000, function(r, cx2)
-		if r.status == 0 then
-			local ok2, t = pcall(tern.json.decode, r.stdout)
-			if ok2 and type(t) == "table" then
-				S.tags = t
-			end
-		else
-			warn_once(cx2, "tags:sqlite", "error", "Agent Sessions: tags unavailable", (r.stderr or ""):sub(1, 200))
-		end
-		done(cx2)
-	end)
-	if not ok then
-		warn_once(cx, "node:missing", "error", "Agent Sessions: node not found", tostring(err):sub(1, 200))
-		if then_ then then_(cx) end
-	end
-end
-
-local function scan(cx)
-	if S.scanning then return end
-	S.scanning = true
-	local ok, err = run_node({ "scan.js" }, 60000, function(r, cx2)
-		S.scanning = false
-		if r.stderr and r.stderr ~= "" then
-			local warning = r.stderr:match("warning:[^\n]*")
-			if warning then
-				warn_once(cx2, "scan:" .. warning, "error", "Agent Sessions", warning:sub(1, 240))
-			end
-		end
-		if r.status ~= 0 then
-			if r.timed_out then
-				cx2:toast("error", "Session scan timed out")
-			else
-				cx2:toast("error", "Session scan failed", (r.stderr or ""):sub(1, 200))
-			end
-			return
-		end
-		local ok2, rows = pcall(tern.json.decode, r.stdout)
-		if not ok2 or type(rows) ~= "table" then
-			cx2:toast("error", "Session scan returned bad JSON")
-			return
-		end
-		table.sort(rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
-		S.rows = rows
-		local live = {}
-		for _, s in ipairs(rows) do live[key_of(s)] = true end
-		for k in pairs(S.selected) do
-			if not live[k] then S.selected[k] = nil end
-		end
-		S.page = 0
-		render(cx2)
-	end)
-	if not ok then
-		S.scanning = false
-		warn_once(cx, "node:missing", "error", "Agent Sessions: node not found", tostring(err):sub(1, 200))
-	end
-end
-
-local function refresh(cx)
-	load_tags(cx, function(cx2)
-		scan(cx2)
-	end)
-end
-
-local function find_canvas(cx)
-	for _, c in ipairs(cx.canvas:list()) do
-		if c.owner == tern.plugin.id then return c.pane end
-	end
-	return nil
-end
-
-local function open_dashboard(cx)
-	local pane = find_canvas(cx)
-	if pane then
-		S.pane = pane
-		cx.layout:focus(pane)
-		pcall(function()
-			cx.canvas:set(pane, { about = "Session history for Claude Code, Antigravity, Pi, omp and Carly. Resume or copy a command; aliases and tags live in this plugin's own database and never touch the session files." })
-		end)
-		refresh(cx)
-		return
-	end
-	local p, err = cx.canvas:open({
-		title = "Agent Sessions",
-		about = "Session history for Claude Code, Antigravity, Pi, omp and Carly. Resume or copy a command; aliases and tags live in this plugin's own database and never touch the session files.",
-		view = ui.node("col", { gap = "sm" }, { ui.text("Scanning sessions…") }),
-	})
-	if not p then
-		cx:toast("error", "Could not open Agent Sessions", tostring(err))
-		return
-	end
-	S.pane = p
-	refresh(cx)
-end
-
-local function resume(cx, s)
-	if not safe_id(s.id) then
-		cx:toast("error", "This session id can't be resumed safely", tostring(s.id))
-		return
-	end
-	local cmd = resume_cmd(s)
-	if not cmd then
-		cx:toast("error", "No resume command for " .. s.agent)
-		return
-	end
-	local spec = { name = s.agent .. " resume", launch = { command = cmd } }
-	if s.cwd and s.cwd ~= "" then
-		spec.cwd = s.cwd
-	end
-	local tab, err = cx.layout:tab(spec)
-	if not tab then
-		cx:toast("error", "Could not open the resume tab", tostring(err):sub(1, 200))
-	end
-end
-
-local function shell_quote_dir(shell, cwd)
+local function shell_quote_dir(shell: string?, cwd: string): string
 	local base = ((shell or ""):match("[^\\/]+$") or shell or ""):lower()
 	if base:find("cmd", 1, true) then
 		return 'cd /d "' .. cwd .. '"'
 	elseif base:find("pwsh", 1, true) or base:find("powershell", 1, true) then
 		return "Set-Location -LiteralPath '" .. cwd:gsub("'", "''") .. "'"
+	elseif base:find("bash", 1, true) or base:find("zsh", 1, true) or base:find("fish", 1, true) or base == "sh" then
+		return "cd '" .. cwd:gsub("'", "'\\''") .. "'"
+	end
+	if tern.runtime.os == "windows" then
+		return "Set-Location -LiteralPath '" .. cwd:gsub("'", "''") .. "'"
 	end
 	return "cd '" .. cwd:gsub("'", "'\\''") .. "'"
 end
 
-local function copy_payload(cx, s)
-	local cmd = resume_cmd(s)
+local function program_to_agent(program: string?, command: string?): string?
+	local p = ((program or "") .. " " .. (command or "")):lower()
+	if p:find("claude", 1, true) then return "claude" end
+	if p:find("antigravity", 1, true) or p:match("%f[%w]agy%f[%W]") then return "antigravity" end
+	if p:match("%f[%w]omp%f[%W]") then return "omp" end
+	if p:match("%f[%w]pi%f[%W]") then return "pi" end
+	return nil
+end
+
+local function match_live_panes_by_id(rows: { any }, live_list: { any }): ({ [string]: number }, { [number]: boolean })
+	local map: { [string]: number } = {}
+	local claimed_pane: { [number]: boolean } = {}
+	for _, s in ipairs(rows) do
+		local sid = s.id or ""
+		if sid ~= "" then
+			for _, live in ipairs(live_list) do
+				local hay = (live.command or "") .. " " .. (live.title or "")
+				if hay:find(sid, 1, true) then
+					map[key_of(s)] = live.pane
+					claimed_pane[live.pane] = true
+					break
+				end
+			end
+		end
+	end
+	return map, claimed_pane
+end
+
+local function match_newest_session_per_agent_cwd(rows: { any }, live_list: { any }, map: { [string]: number }, claimed_pane: { [number]: boolean })
+	local claimed_bucket: { [string]: boolean } = {}
+	for _, s in ipairs(rows) do
+		local k = key_of(s)
+		local scwd = normalize_path(s.cwd)
+		if not map[k] and scwd ~= "" then
+			local bucket = (s.agent or "") .. "|" .. scwd:lower()
+			if not claimed_bucket[bucket] then
+				for _, live in ipairs(live_list) do
+					if not claimed_pane[live.pane] then
+						local la = program_to_agent(live.program, live.command)
+						local lcwd = normalize_path(live.cwd)
+						if la == s.agent and lcwd ~= "" and lcwd:lower() == scwd:lower() then
+							map[k] = live.pane
+							claimed_pane[live.pane] = true
+							claimed_bucket[bucket] = true
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+local function compute_live_map(rows: { any }): { [string]: number }
+	local live_list = {}
+	for _, info in pairs(cached_live) do
+		if type(info) == "table" and type(info.pane) == "number" then
+			live_list[#live_list + 1] = info
+		end
+	end
+	if #live_list == 0 then return {} end
+
+	local map, claimed_pane = match_live_panes_by_id(rows, live_list)
+	match_newest_session_per_agent_cwd(rows, live_list, map, claimed_pane)
+	return map
+end
+
+local function focus_pane(cx: WindowCx, pane: number): boolean
+	local info = cx.session:pane(pane)
+	if not info then
+		cx:toast("info", "That agent pane is no longer open")
+		return false
+	end
+	if info.parked then
+		cx.layout:unpark(pane)
+	end
+	cx.layout:focus(pane)
+	return true
+end
+
+local function notify_manager_blocks(cx: WindowCx, act: string)
+	for _, p in ipairs(cx.session:panes()) do
+		if p.block == BLOCK_KIND then
+			pcall(function()
+				cx.session:event(p.pane, { ev = "action", id = "main", act = act })
+			end)
+		end
+	end
+end
+
+local function open_manager(cx: WindowCx)
+	for _, p in ipairs(cx.session:panes()) do
+		if p.block == BLOCK_KIND then
+			if p.parked then
+				cx.layout:unpark(p.pane)
+			end
+			cx.layout:focus(p.pane)
+			return
+		end
+	end
+	local focused_id = cx.session:focused()
+	local cwd = ""
+	if focused_id then
+		local info = cx.session:pane(focused_id)
+		if info and info.cwd and info.cwd ~= "" then
+			cwd = normalize_path(info.cwd)
+			pcall(tern.kv.set, "focused_cwd", cwd)
+		end
+	end
+	local args = cwd ~= "" and { cwd } or {}
+	local pane = cx:new_block(BLOCK_KIND, args)
+	if not pane then
+		cx:toast("error", "Could not open Agent Sessions block")
+	end
+end
+
+local function resume_session(cx: WindowCx, s: any, bypass_override: boolean?)
+	local bypass = if bypass_override ~= nil then bypass_override else bypass_enabled()
+	local cmd = resume_cmd(s.agent or "", s.id or "", bypass)
 	if not cmd then
 		if s.path and s.path ~= "" then
 			cx:copy(s.path)
-			cx:toast("info", "Copied transcript path", s.path)
+			cx:toast("info", "Session cannot be resumed directly; copied transcript path", s.path)
+		else
+			cx:toast("error", "No resume command for " .. tostring(s.agent))
 		end
 		return
 	end
-	local cwd = s.cwd or ""
-	local cd = ""
-	if cwd ~= "" then
-		local shell = tostring(cx.settings:get("shell") or "")
-		cd = shell_quote_dir(shell, cwd) .. "\n"
+
+	local raw_cwd = normalize_path(s.cwd)
+	local effective_cwd = raw_cwd
+	if effective_cwd == "" then
+		effective_cwd = home_dir()
+	else
+		local exists = false
+		pcall(function() exists = tern.fs.exists(effective_cwd) end)
+		if not exists then
+			local fallback = home_dir()
+			cx:toast("info", "Original folder not found; opening in home", effective_cwd)
+			effective_cwd = fallback
+		end
 	end
-	cx:copy(cd .. cmd)
-	cx:toast("info", "Copied resume command", cmd)
+
+	local title = trim(s.title) ~= "" and trim(s.title) or display_title_of(s)
+	local tab_name = cut_chars(title:gsub("%s+", " "), 28)
+	if tab_name == "" or tab_name == "(untitled)" then
+		tab_name = (AGENT_LABEL[s.agent] or s.agent or "Agent") .. " session"
+	end
+
+	local spec: TabSpec = {
+		name = tab_name,
+		launch = { command = cmd },
+	}
+	if effective_cwd ~= "" then
+		spec.cwd = effective_cwd
+	end
+	local tab, err = cx.layout:tab(spec)
+	if not tab then
+		cx:toast("error", "Could not open resume tab", tostring(err):sub(1, 200))
+	end
 end
 
-local function open_detail(cx, s)
-	local key = key_of(s)
-	S.detail = s
-	S.transcript = nil
-	S.loading = true
-	render(cx)
-	local ok, err = run_node({ "transcript.js", "--agent", s.agent, "--path", s.path or "", "--id", s.id }, 30000, function(r, cx2)
-		if not S.detail or key_of(S.detail) ~= key then return end
-		S.loading = false
-		if r.status == 0 and r.stdout ~= "" then
-			S.transcript = r.stdout
-		else
-			S.transcript = "_Could not read this transcript._\n\n```\n" .. (r.stderr or ""):sub(1, 800) .. "\n```"
+local function handoff_to_carly(cx: WindowCx, s: any)
+	local title = trim(s.title) ~= "" and trim(s.title) or display_title_of(s)
+	local lines = {
+		"Continue from this previous " .. (AGENT_LABEL[s.agent] or s.agent or "agent") .. " session:",
+		"- Title: " .. title,
+		"- Agent: " .. tostring(s.agent or "") .. " (id: " .. tostring(s.id or "") .. ")",
+	}
+	if s.cwd and s.cwd ~= "" then
+		lines[#lines + 1] = "- Folder: " .. s.cwd
+	end
+	if s.path and s.path ~= "" then
+		lines[#lines + 1] = "- Transcript: " .. s.path
+	end
+	lines[#lines + 1] = 'Read its transcript via `plugins["agent-sessions"].transcript(agent, path)` if helpful, then summarize where it left off and ask how I want to proceed.'
+	cx:ask_carly(table.concat(lines, "\n"))
+end
+
+local function sync_live_agents_now(cx: WindowCx)
+	local snapshot: { [string]: any } = {}
+	local ok_a, agents = pcall(function() return cx.agents:list() end)
+	if ok_a and type(agents) == "table" then
+		for _, a in ipairs(agents) do
+			if a.state ~= "exited" then
+				local pinfo = cx.session:pane(a.pane)
+				snapshot[tostring(a.pane)] = {
+					pane = a.pane,
+					cwd = normalize_path(a.cwd),
+					program = (pinfo and pinfo.program) or "",
+					command = type(a.command) == "string" and a.command or "",
+					title = (pinfo and pinfo.title) or "",
+					state = a.state or "idle",
+				}
+			end
 		end
-		render(cx2)
+	end
+
+	for _, p in ipairs(cx.session:panes()) do
+		local key = tostring(p.pane)
+		local is_exec_pane = p.kind == "terminal" or p.kind == "agent"
+		if not snapshot[key] and is_exec_pane and not p.exited then
+			local running_line = type(p.running) == "table" and type(p.running.line) == "string" and p.running.line or ""
+			local ag = running_line ~= "" and program_to_agent(p.program, running_line) or nil
+			if not ag and p.kind == "agent" then
+				ag = program_to_agent(p.program, nil)
+			end
+			if ag then
+				snapshot[key] = {
+					pane = p.pane,
+					cwd = normalize_path(p.cwd),
+					program = p.program or ag,
+					command = running_line,
+					title = p.title or "",
+					state = p.busy and "working" or "idle",
+				}
+			end
+		end
+	end
+
+	local encoded = tern.json.encode(snapshot)
+	reload_caches()
+	cached_live = snapshot
+	if encoded ~= cached_live_json then
+		cached_live_json = encoded
+		pcall(tern.kv.set, "live_agents", snapshot)
+		tern.chrome.refresh()
+		notify_manager_blocks(cx, "live-sync")
+	end
+end
+
+local function schedule_live_sync()
+	if sync_timer then
+		sync_timer:cancel()
+		sync_timer = nil
+	end
+	sync_timer = tern.timer(250, function(cx)
+		sync_timer = nil
+		if cx then
+			sync_live_agents_now(cx)
+		end
+	end)
+end
+
+local function open_quick_resume_picker(cx: WindowCx, rows: { any })
+	reload_caches()
+	local live_map = compute_live_map(rows)
+	local items: { PickItem } = {}
+	local live_items: { PickItem } = {}
+	local recent_items: { PickItem } = {}
+
+	for _, s in ipairs(rows) do
+		local title = display_title_of(s)
+		local folder = short_cwd(s.cwd)
+		local ago = format_ago(s.time)
+		local live_pane = live_map[key_of(s)]
+		local parts = { AGENT_LABEL[s.agent] or s.agent }
+		if folder ~= "" then parts[#parts + 1] = folder end
+		if ago ~= "" then parts[#parts + 1] = ago end
+		if live_pane then parts[#parts + 1] = "live pane #" .. tostring(live_pane) end
+
+		local item: PickItem = {
+			label = cut_chars(title, 64),
+			detail = table.concat(parts, " · "),
+			group = live_pane and "Live" or "Recent",
+			icon = agent_icon(s.agent),
+			current = live_pane ~= nil,
+			session = s,
+			live_pane = live_pane,
+		}
+		if live_pane then
+			live_items[#live_items + 1] = item
+		else
+			recent_items[#recent_items + 1] = item
+		end
+	end
+
+	for _, it in ipairs(live_items) do items[#items + 1] = it end
+	for _, it in ipairs(recent_items) do items[#items + 1] = it end
+
+	if #items == 0 then
+		cx:toast("info", "No agent sessions found")
+		return
+	end
+
+	cx:pick({
+		items = items,
+		placeholder = "Quick resume agent session…",
+		icon = "history",
+		action = "resume",
+	}):next(function(picked, _err, cx2)
+		if not picked or not cx2 then return end
+		if picked.live_pane then
+			focus_pane(cx2, picked.live_pane)
+		elseif picked.session then
+			if picked.session.agent == "carly" then
+				open_manager(cx2)
+			else
+				resume_session(cx2, picked.session)
+			end
+		end
+	end)
+end
+
+local function quick_resume(cx: WindowCx)
+	reload_caches()
+	if #cached_recent > 0 then
+		open_quick_resume_picker(cx, cached_recent)
+		return
+	end
+	cx:toast("info", "Scanning agent sessions…")
+	local ok, err = pcall(function()
+		tern.process.run(
+			{ "node", DIR .. "/scan.js" },
+			{ env = { TERN_PLUGIN_DATA = DATA_DIR }, timeout_ms = 30000 },
+			function(r, cx2)
+				if not cx2 then return end
+				if r.status ~= 0 then
+					cx2:toast("error", "Session scan failed", (r.stderr or ""):sub(1, 200))
+					return
+				end
+				local okj, rows = pcall(tern.json.decode, r.stdout)
+				if not okj or type(rows) ~= "table" then
+					cx2:toast("error", "Session scan returned invalid JSON")
+					return
+				end
+				table.sort(rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
+				local top = {}
+				for i = 1, math.min(#rows, RECENT_CACHE_MAX) do
+					local s = rows[i]
+					top[i] = {
+						agent = s.agent,
+						id = s.id,
+						title = s.title or "",
+						cwd = s.cwd or "",
+						path = s.path or "",
+						time = s.time or 0,
+					}
+				end
+				cached_recent = top
+				pcall(tern.kv.set, "recent_sessions", tern.json.array(top))
+				tern.chrome.refresh()
+				open_quick_resume_picker(cx2, top)
+			end
+		)
 	end)
 	if not ok then
-		if not S.detail or key_of(S.detail) ~= key then return end
-		S.loading = false
-		S.transcript = "_node is not available._"
-		render(cx)
 		cx:toast("error", "Agent Sessions: node not found", tostring(err):sub(1, 200))
 	end
 end
 
-local function rename(cx, s)
-	local t = tags_of(s)
-	cx:prompt({ value = t.alias or "", placeholder = "session name" }):next(function(line, err, cx2)
-		if line == nil then return end
-		line = trim(line)
-		local key = key_of(s)
-		local old = S.tags[key]
-		local old_copy = old and { alias = old.alias or "", tags = old.tags or {} } or nil
-		S.tags[key] = { alias = line, tags = t.tags or {} }
-		local ok, e = run_node({ "tags.js", "set", s.agent, s.id, line, tern.json.encode(t.tags or {}) }, 10000, function(r, cx3)
-			if r.status ~= 0 then
-				S.tags[key] = old_copy
-				cx3:toast("error", "Could not save name", (r.stderr or ""):sub(1, 200))
+local function decode_link_payload(url: string): (string, any)
+	local rest = url:sub(#LINK_PREFIX + 1)
+	local action, query = rest:match("^([^?]+)%??(.*)$")
+	action = action or ""
+	query = query or ""
+	local p_b64 = query:match("p=([^&]+)")
+	if p_b64 then
+		local okb, raw = pcall(tern.base64.decode, p_b64)
+		if okb and raw then
+			local okj, data = pcall(tern.json.decode, raw)
+			if okj then return action, data end
+		end
+	end
+	local pane_str = query:match("pane=(%d+)")
+	if pane_str then
+		return action, { pane = tonumber(pane_str) }
+	end
+	return action, {}
+end
+
+tern.route.link(function(link, cx)
+	if link.url:sub(1, #LINK_PREFIX) ~= LINK_PREFIX then
+		return nil
+	end
+	local action, data = decode_link_payload(link.url)
+	if type(data) ~= "table" then data = {} end
+
+	if action == "resume" then
+		resume_session(cx, data, data.bypass)
+	elseif action == "copy_cmd" then
+		local bypass = if data.bypass ~= nil then data.bypass else bypass_enabled()
+		local cmd = resume_cmd(data.agent or "", data.id or "", bypass)
+		if cmd then
+			local cwd = normalize_path(data.cwd)
+			local prefix = ""
+			if cwd ~= "" then
+				local shell = ""
+				pcall(function() shell = tostring(cx.settings:get("shell") or "") end)
+				prefix = shell_quote_dir(shell, cwd) .. "\n"
 			end
-			render(cx3)
-		end)
-		if not ok then
-			S.tags[key] = old_copy
-			cx2:toast("error", "Could not save name", tostring(e):sub(1, 200))
+			cx:copy(prefix .. cmd)
+			cx:toast("info", "Copied resume command", cmd)
+		elseif data.path and data.path ~= "" then
+			cx:copy(data.path)
+			cx:toast("info", "Copied transcript path", data.path)
 		end
-		render(cx2)
-	end)
-end
-
-local function edit_tags(cx, s)
-	local t = tags_of(s)
-	cx:prompt({ value = table.concat(t.tags or {}, ", "), placeholder = "tag1, tag2" }):next(function(line, err, cx2)
-		if line == nil then return end
-		local tags = {}
-		for x in line:gmatch("[^,]+") do
-			x = trim(x)
-			if x ~= "" then tags[#tags + 1] = x end
+	elseif action == "focus" then
+		if type(data.pane) == "number" then
+			focus_pane(cx, data.pane)
 		end
-		local key = key_of(s)
-		local old = S.tags[key]
-		local old_copy = old and { alias = old.alias or "", tags = old.tags or {} } or nil
-		S.tags[key] = { alias = t.alias or "", tags = tags }
-		local ok, e = run_node({ "tags.js", "set", s.agent, s.id, t.alias or "", tern.json.encode(tags) }, 10000, function(r, cx3)
-			if r.status ~= 0 then
-				S.tags[key] = old_copy
-				cx3:toast("error", "Could not save tags", (r.stderr or ""):sub(1, 200))
-			end
-			render(cx3)
-		end)
-		if not ok then
-			S.tags[key] = old_copy
-			cx2:toast("error", "Could not save tags", tostring(e):sub(1, 200))
-		end
-		render(cx2)
-	end)
-end
-
-local function pick_folder(cx)
-	local seen, items = {}, { { label = "(any folder)", detail = "" } }
-	for _, s in ipairs(S.rows) do
-		local c = s.cwd or ""
-		if c ~= "" and not seen[c] then
-			seen[c] = true
-			items[#items + 1] = { label = short_cwd(s), detail = c }
-		end
-	end
-	table.sort(items, function(a, b) return a.label:lower() < b.label:lower() end)
-	cx:pick({ items = items }):next(function(item, err, cx2)
-		if not item then return end
-		S.filter.folder = (item.detail ~= "" and item.detail) or nil
-		S.page = 0
-		render(cx2)
-	end)
-end
-
-local function pick_tag(cx)
-	local seen, items = {}, { { label = "(any tag)", detail = "" } }
-	for _, s in ipairs(S.rows) do
-		for _, t in ipairs(tags_of(s).tags or {}) do
-			if not seen[t] then
-				seen[t] = true
-				items[#items + 1] = { label = "#" .. t, detail = t }
-			end
-		end
-	end
-	table.sort(items, function(a, b) return a.label:lower() < b.label:lower() end)
-	cx:pick({ items = items }):next(function(item, err, cx2)
-		if not item then return end
-		S.filter.tag = (item.detail ~= "" and item.detail) or nil
-		S.page = 0
-		render(cx2)
-	end)
-end
-
-local function pick_search(cx)
-	cx:prompt({ value = S.filter.q or "", placeholder = "search title, folder or tag" }):next(function(line, err, cx2)
-		if line == nil then return end
-		line = trim(line)
-		S.filter.q = line ~= "" and line or nil
-		S.page = 0
-		render(cx2)
-	end)
-end
-
-local function remove_row(s)
-	for i, x in ipairs(S.rows) do
-		if x.agent == s.agent and x.id == s.id then
-			table.remove(S.rows, i)
-			break
-		end
-	end
-	S.tags[key_of(s)] = nil
-	S.hidden[key_of(s)] = nil
-	if S.detail and key_of(S.detail) == key_of(s) then
-		S.detail = nil
-		S.transcript = nil
-	end
-end
-
-local function hide_session(cx, s)
-	local key = key_of(s)
-	local old = S.hidden[key]
-	S.hidden[key] = true
-	local ok, err = run_node({ "tags.js", "hide", s.agent, s.id }, 10000, function(r, cx2)
-		if r.status ~= 0 then
-			S.hidden[key] = old
-			cx2:toast("error", "Could not hide session", (r.stderr or ""):sub(1, 200))
-		end
-		render(cx2)
-	end)
-	if not ok then
-		S.hidden[key] = old
-		cx:toast("error", "Could not hide session", tostring(err):sub(1, 200))
-	end
-	render(cx)
-end
-
-local function restore_session(cx, s)
-	local key = key_of(s)
-	local old = S.hidden[key]
-	S.hidden[key] = nil
-	local ok, err = run_node({ "tags.js", "unhide", s.agent, s.id }, 10000, function(r, cx2)
-		if r.status ~= 0 then
-			S.hidden[key] = old
-			cx2:toast("error", "Could not restore session", (r.stderr or ""):sub(1, 200))
-		end
-		render(cx2)
-	end)
-	if not ok then
-		S.hidden[key] = old
-		cx:toast("error", "Could not restore session", tostring(err):sub(1, 200))
-	end
-	render(cx)
-end
-
-local function delete_one(cx, s, cb)
-	local started, why = run_node({ "delete.js", "--agent", s.agent, "--id", s.id, "--path", s.path or "" }, 30000, function(r, cx3)
-		local ok, errors, warnings = false, {}, {}
-		if r.status == 0 then
-			local okj, parsed = pcall(tern.json.decode, r.stdout)
-			if okj and parsed and parsed.ok then
-				ok = true
-				warnings = parsed.warnings or {}
-			elseif okj and parsed and parsed.errors then
-				errors = parsed.errors
-				warnings = parsed.warnings or {}
+	elseif action == "prompt_rename" then
+		local k = key_of(data)
+		local map = kv_table("aliases_tags")
+		local cur = type(map[k]) == "table" and map[k] or { alias = "", tags = {} }
+		cx:prompt({
+			value = cur.alias or "",
+			placeholder = "Custom session name (empty to clear)",
+			icon = "pen",
+			action = "save",
+		}):next(function(line, _err, cx2)
+			if line == nil or not cx2 then return end
+			local latest = kv_table("aliases_tags")
+			local entry = type(latest[k]) == "table" and latest[k] or { alias = "", tags = {} }
+			local cleaned = trim(line)
+			local cur_tags = type(entry.tags) == "table" and entry.tags or {}
+			if cleaned == "" and #cur_tags == 0 then
+				latest[k] = nil
 			else
-				errors = { (r.stderr or "delete failed"):sub(1, 200) }
+				latest[k] = { alias = cleaned, tags = tern.json.array(cur_tags) }
 			end
-		else
-			errors = { (r.stderr or ""):sub(1, 200) }
-		end
-		if ok then
-			remove_row(s)
-			run_node({ "tags.js", "set", s.agent, s.id, "", "[]" }, 10000, function() end)
-			run_node({ "tags.js", "unhide", s.agent, s.id }, 10000, function() end)
-			render(cx3)
-		end
-		cb(ok, errors, warnings, cx3)
-	end)
-	if not started then
-		tern.timer(0, function(fresh)
-			cb(false, { tostring(why) }, {}, fresh)
+			pcall(tern.kv.set, "aliases_tags", latest)
+			cached_aliases_tags = latest
+			notify_manager_blocks(cx2, "kv-sync")
+			tern.chrome.refresh()
 		end)
-	end
-end
-
-local function confirm_delete(cx, s)
-	cx:pick({ items = {
-		{ label = "Delete permanently", detail = "id " .. s.id },
-		{ label = "Cancel" },
-	} }):next(function(item, err, cx2)
-		if not item or item.label ~= "Delete permanently" then return end
-		delete_one(cx2, s, function(ok, errors, warnings, cx3)
-			local c = cx3 or cx2
-			if ok then
-				c:toast("success", "Session deleted", s.id)
-				if #warnings > 0 then
-					c:toast("info", "Some cleanup failed", table.concat(warnings, "; "):sub(1, 240))
-				end
-			else
-				c:toast("error", "Could not delete session", table.concat(errors, "; "):sub(1, 240))
-			end
-			render(c)
-		end)
-	end)
-end
-
-local function delete_selected(cx)
-	local keys = {}
-	for k in pairs(S.selected) do
-		if find_session(k) then keys[#keys + 1] = k end
-	end
-	table.sort(keys)
-	if #keys == 0 then return end
-	cx:pick({ items = {
-		{ label = "Delete " .. tostring(#keys) .. (#keys == 1 and " session" or " sessions") .. " permanently", detail = "cannot be undone" },
-		{ label = "Cancel" },
-	} }):next(function(item, err, cx2)
-		if not item or item.label:sub(1, 6) ~= "Delete" then return end
-		local deleted, failed, cleanup, index = 0, {}, {}, 1
-		local function step(cx3)
-			while index <= #keys do
-				local s = find_session(keys[index])
-				index = index + 1
-				if s then
-					delete_one(cx3, s, function(ok, errors, warnings, cx4)
-						if ok then
-							deleted = deleted + 1
-							for _, w in ipairs(warnings) do
-								cleanup[#cleanup + 1] = s.id .. ": " .. tostring(w)
-							end
-						else
-							failed[#failed + 1] = s.id .. ": " .. table.concat(errors, "; "):sub(1, 120)
-						end
-						step(cx4 or cx3)
-					end)
-					return
+	elseif action == "prompt_tags" then
+		local k = key_of(data)
+		local map = kv_table("aliases_tags")
+		local cur = type(map[k]) == "table" and map[k] or { alias = "", tags = {} }
+		local cur_tags = type(cur.tags) == "table" and cur.tags or {}
+		cx:prompt({
+			value = table.concat(cur_tags, ", "),
+			placeholder = "tag1, tag2",
+			icon = "tag",
+			action = "save",
+		}):next(function(line, _err, cx2)
+			if line == nil or not cx2 then return end
+			local parsed, seen = {}, {}
+			for part in line:gmatch("[^,]+") do
+				local tag = trim(part)
+				if tag ~= "" and not seen[tag] then
+					seen[tag] = true
+					parsed[#parsed + 1] = tag
 				end
 			end
-			S.selecting = false
-			S.selected = {}
-			render(cx3)
-			if #failed > 0 then
-				cx3:toast("error", "Deleted " .. deleted .. " of " .. (deleted + #failed) .. " sessions", table.concat(failed, "; "):sub(1, 240))
+			local latest = kv_table("aliases_tags")
+			local entry = type(latest[k]) == "table" and latest[k] or { alias = "", tags = {} }
+			local alias = type(entry.alias) == "string" and trim(entry.alias) or ""
+			if alias == "" and #parsed == 0 then
+				latest[k] = nil
 			else
-				cx3:toast("success", "Deleted " .. deleted .. (deleted == 1 and " session" or " sessions"))
+				latest[k] = { alias = alias, tags = tern.json.array(parsed) }
 			end
-			if #cleanup > 0 then
-				cx3:toast("info", "Some cleanup failed", table.concat(cleanup, "; "):sub(1, 240))
-			end
-		end
-		step(cx2)
-	end)
-end
+			pcall(tern.kv.set, "aliases_tags", latest)
+			cached_aliases_tags = latest
+			notify_manager_blocks(cx2, "kv-sync")
+			tern.chrome.refresh()
+		end)
+	elseif action == "carly" then
+		handoff_to_carly(cx, data)
+	end
 
-local function delete_session(cx, s)
-	cx:pick({ items = {
-		{ label = "Hide from this list", detail = "keeps the session files" },
-		{ label = "Delete from disk…", detail = "permanent, cannot be undone" },
-	} }):next(function(item, err, cx2)
-		if not item then return end
-		if item.label == "Hide from this list" then
-			hide_session(cx2, s)
-		elseif item.label == "Delete from disk…" then
-			confirm_delete(cx2, s)
-		end
-	end)
-end
+	return { handled = true }
+end)
 
 tern.command({
 	id = "open",
@@ -978,153 +624,280 @@ tern.command({
 	icon = "history",
 	group = "Agents",
 	run = function(cx)
-		open_dashboard(cx)
+		open_manager(cx)
+	end,
+})
+
+tern.command({
+	id = "quick-resume",
+	title = "Quick resume agent session",
+	icon = "play",
+	group = "Agents",
+	run = function(cx)
+		quick_resume(cx)
 	end,
 })
 
 tern.on("window_start", function(cx)
-	local pane = find_canvas(cx)
-	if pane then
-		S.pane = pane
-		refresh(cx)
+	reload_caches()
+	sync_live_agents_now(cx)
+	tern.chrome.refresh()
+end)
+
+tern.on("agent_state", function(_ev, _cx)
+	schedule_live_sync()
+end)
+
+tern.on("agent_finished", function(_ev, _cx)
+	schedule_live_sync()
+end)
+
+tern.on("pane_created", function(_ev, _cx)
+	schedule_live_sync()
+end)
+
+tern.on("pane_closed", function(_ev, _cx)
+	schedule_live_sync()
+end)
+
+tern.on("focus", function(ev, cx)
+	local info = cx.session:pane(ev.pane)
+	if info then
+		if info.block == BLOCK_KIND then
+			reload_caches()
+			tern.chrome.refresh()
+		elseif info.cwd and info.cwd ~= "" then
+			pcall(tern.kv.set, "focused_cwd", normalize_path(info.cwd))
+		end
 	end
 end)
 
-tern.on("canvas_action", function(ev, cx)
-	local act = ev.act or ""
-	if act == "back" then
-		S.detail = nil
-		S.transcript = nil
-		render(cx)
-		return true
-	elseif act == "group" then
-		S.group = (S.group == "agent" and "folder") or (S.group == "folder" and "tag") or "agent"
-		S.page = 0
-		render(cx)
-		return true
-	elseif act == "rescan" then
-		refresh(cx)
-		return true
-	elseif act == "toggle-hidden" then
-		S.show_hidden = not S.show_hidden
-		S.page = 0
-		render(cx)
-		return true
-	elseif act == "pick:folder" then
-		pick_folder(cx)
-		return true
-	elseif act == "pick:tag" then
-		pick_tag(cx)
-		return true
-	elseif act == "pick:search" then
-		pick_search(cx)
-		return true
-	elseif act == "toggle-all" then
-		local collapse = false
-		for _, s in ipairs(S.rows) do
-			if matches(s) and group_open(group_of(s)) then
-				collapse = true
+tern.chrome.widget("recent", {
+	name = "Agent Sessions",
+	description = "Active agents and latest coding sessions with 1-click resume",
+	icon = "history",
+	styles = { "text" },
+	render = function(_pane)
+		reload_caches()
+		local active = 0
+		for _ in pairs(cached_live) do active += 1 end
+		local total = #cached_recent
+		local live_map = compute_live_map(cached_recent)
+
+		local card: { WidgetCardRow } = {}
+		local limit = math.min(total, 6)
+		for i = 1, limit do
+			local s = cached_recent[i]
+			local k = key_of(s)
+			local live_pane = live_map[k]
+			local ago = format_ago(s.time)
+			local title = cut_chars(display_title_of(s), 42)
+			local line = ago ~= "" and (title .. " · " .. ago) or title
+			local btn_id = live_pane and "focus" or ((s.agent == "carly") and "open" or "resume")
+			local btn_label = live_pane and "Focus" or ((s.agent == "carly") and "Open" or "Resume")
+			card[#card + 1] = {
+				id = "k:" .. k,
+				label = AGENT_LABEL[s.agent] or s.agent,
+				text = line,
+				tone = live_pane and "accent" or nil,
+				actions = { { id = btn_id, label = btn_label } },
+			}
+		end
+
+		local text
+		if active > 0 and total > 0 then
+			text = tostring(active) .. " live · " .. tostring(total)
+		elseif active > 0 then
+			text = tostring(active) .. " live"
+		elseif total > 0 then
+			text = tostring(total)
+		else
+			text = "Sessions"
+		end
+
+		return {
+			text = text,
+			tone = active > 0 and "accent" or nil,
+			command = "plugin.agent-sessions.open",
+			card = #card > 0 and card or nil,
+		}
+	end,
+})
+
+tern.on("widget_action", function(ev, cx)
+	if ev.widget ~= "recent" then return false end
+	reload_caches()
+	local target_key = (ev.row or ""):match("^k:(.+)$")
+	local s: any = nil
+	if target_key then
+		for _, item in ipairs(cached_recent) do
+			if key_of(item) == target_key then
+				s = item
 				break
 			end
 		end
-		for _, s in ipairs(S.rows) do
-			if matches(s) then
-				S.collapsed[group_of(s)] = collapse
-			end
-		end
-		S.page = 0
-		render(cx)
-		return true
-	elseif act == "select-mode" then
-		S.selecting = not S.selecting
-		clear_selection()
-		render(cx)
-		return true
-	elseif act == "clear-filters" then
-		S.filter.folder, S.filter.tag, S.filter.q = nil, nil, nil
-		S.page = 0
-		if S.selecting then clear_selection() end
-		render(cx)
-		return true
-	elseif act == "page-prev" then
-		if (S.page or 0) > 0 then
-			S.page = S.page - 1
-			render(cx)
-		end
-		return true
-	elseif act == "page-next" then
-		S.page = (S.page or 0) + 1
-		render(cx)
-		return true
-	elseif act == "select-all" then
-		local any, all = false, true
-		for _, s in ipairs(S.rows) do
-			if matches(s) then
-				any = true
-				if not S.selected[key_of(s)] then all = false; break end
-			end
-		end
-		local target = not (any and all)
-		for _, s in ipairs(S.rows) do
-			if matches(s) then
-				S.selected[key_of(s)] = target or nil
-			end
-		end
-		render(cx)
-		return true
-	elseif act == "delete-selected" then
-		delete_selected(cx)
+	end
+	if not s then
+		open_manager(cx)
 		return true
 	end
+	if ev.act == "focus" then
+		local live_pane = compute_live_map(cached_recent)[key_of(s)]
+		if live_pane then
+			focus_pane(cx, live_pane)
+		else
+			resume_session(cx, s)
+		end
+	elseif ev.act == "resume" then
+		resume_session(cx, s)
+	else
+		open_manager(cx)
+	end
+	return true
+end)
 
-	if act:sub(1, 6) == "group:" then
-		local g = act:sub(7)
-		S.collapsed[g] = group_open(g)
-		render(cx)
-		return true
-	end
+local function enrich_session(s: any): { [string]: any }
+	local entry = cached_aliases_tags[key_of(s)]
+	local alias = (type(entry) == "table" and type(entry.alias) == "string" and trim(entry.alias) ~= "") and trim(entry.alias) or nil
+	local tags = (type(entry) == "table" and type(entry.tags) == "table") and entry.tags or {}
+	return {
+		agent = s.agent or "",
+		id = s.id or "",
+		title = s.title or "",
+		alias = alias,
+		tags = tern.json.array(tags),
+		cwd = s.cwd or "",
+		path = s.path or "",
+		time = s.time or 0,
+	}
+end
 
-	local op, key = act:match("^(%a+):(.+)$")
-	if op and key then
-		local s = find_session(key)
-		if not s then return false end
-		if op == "select" then
-			open_detail(cx, s)
-			return true
-		elseif op == "mark" then
-			local k = key_of(s)
-			if S.selected[k] then
-				S.selected[k] = nil
-			else
-				S.selected[k] = true
-			end
-			render(cx)
-			return true
-		elseif op == "resume" then
-			resume(cx, s)
-			return true
-		elseif op == "copy" then
-			copy_payload(cx, s)
-			return true
-		elseif op == "copypath" then
-			if s.path and s.path ~= "" then
-				cx:copy(s.path)
-				cx:toast("info", "Copied transcript path", s.path)
-			end
-			return true
-		elseif op == "rename" then
-			rename(cx, s)
-			return true
-		elseif op == "tag" then
-			edit_tags(cx, s)
-			return true
-		elseif op == "delete" then
-			delete_session(cx, s)
-			return true
-		elseif op == "restore" then
-			restore_session(cx, s)
-			return true
+tern.carly.context(function(_cx)
+	reload_caches()
+	local active_names = {}
+	for _, info in pairs(cached_live) do
+		if type(info) == "table" then
+			local ag = program_to_agent(info.program, info.command) or info.program or "agent"
+			local dir = short_cwd(info.cwd)
+			active_names[#active_names + 1] = dir ~= "" and (ag .. "@" .. dir) or ag
 		end
 	end
-	return false
+	local msg = "Agent Sessions: " .. tostring(#cached_recent) .. " cached recent sessions"
+	if #active_names > 0 then
+		msg ..= "; " .. tostring(#active_names) .. " live (" .. table.concat(active_names, ", ") .. ")"
+	end
+	msg ..= ". Exports: recent(limit?), search(query, agent?), transcript(agent, path)."
+	if #msg > 400 then
+		msg = msg:sub(1, 397) .. "..."
+	end
+	return msg
+end)
+
+tern.carly.export("recent", {
+	sig = "(limit: number?) -> { { agent: string, id: string, title: string, alias: string?, tags: { string }, cwd: string, path: string, time: number } }",
+	doc = "List recent agent sessions across Claude Code, Antigravity, omp, Pi and Carly, newest first.",
+}, function(limit, _cx, call)
+	local n = (type(limit) == "number" and limit > 0) and math.min(math.floor(limit), 100) or 20
+	reload_caches()
+	if #cached_recent > 0 and n <= #cached_recent then
+		local out = {}
+		for i = 1, math.min(n, #cached_recent) do
+			out[i] = enrich_session(cached_recent[i])
+		end
+		return tern.json.array(out)
+	end
+	tern.process.run(
+		{ "node", DIR .. "/scan.js" },
+		{ env = { TERN_PLUGIN_DATA = DATA_DIR }, timeout_ms = 25000 },
+		function(r)
+			if call.cancelled then return end
+			if r.status ~= 0 then
+				call:fail("scan failed: " .. (r.stderr or ""):sub(1, 200))
+				return
+			end
+			local okj, rows = pcall(tern.json.decode, r.stdout)
+			if not okj or type(rows) ~= "table" then
+				call:fail("scan returned invalid JSON")
+				return
+			end
+			table.sort(rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
+			reload_caches()
+			local out = {}
+			for i = 1, math.min(n, #rows) do
+				out[i] = enrich_session(rows[i])
+			end
+			call:reply(tern.json.array(out))
+		end
+	)
+	return call:wait(30000)
+end)
+
+tern.carly.export("search", {
+	sig = "(query: string, agent: string?) -> { { agent: string, id: string, title: string, alias: string?, tags: { string }, cwd: string, path: string, time: number } }",
+	doc = "Search agent sessions by title, alias, folder path or tag, optionally filtered by agent.",
+}, function(query, agent, _cx, call)
+	local q = trim(type(query) == "string" and query or ""):lower()
+	local ag = (type(agent) == "string" and trim(agent) ~= "") and trim(agent):lower() or nil
+	tern.process.run(
+		{ "node", DIR .. "/scan.js" },
+		{ env = { TERN_PLUGIN_DATA = DATA_DIR }, timeout_ms = 25000 },
+		function(r)
+			if call.cancelled then return end
+			if r.status ~= 0 then
+				call:fail("scan failed: " .. (r.stderr or ""):sub(1, 200))
+				return
+			end
+			local okj, rows = pcall(tern.json.decode, r.stdout)
+			if not okj or type(rows) ~= "table" then
+				call:fail("scan returned invalid JSON")
+				return
+			end
+			reload_caches()
+			table.sort(rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
+			local out = {}
+			for _, s in ipairs(rows) do
+				if not ag or (s.agent or ""):lower() == ag then
+					local en = enrich_session(s)
+					local matched = true
+					if q ~= "" then
+						local hay = ((en.alias or "") .. " " .. en.title .. " " .. en.cwd .. " " .. en.agent .. " " .. table.concat(en.tags, " ")):lower()
+						for word in q:gmatch("%S+") do
+							if not hay:find(word, 1, true) then matched = false; break end
+						end
+					end
+					if matched then
+						out[#out + 1] = en
+						if #out >= 40 then break end
+					end
+				end
+			end
+			call:reply(tern.json.array(out))
+		end
+	)
+	return call:wait(30000)
+end)
+
+tern.carly.export("transcript", {
+	sig = "(agent: string, path: string) -> string",
+	doc = "Read an agent session transcript rendered as Markdown (capped at 160 KB).",
+}, function(agent, file_path, _cx, call)
+	if type(agent) ~= "string" or trim(agent) == "" then
+		error("agent is required")
+	end
+	if type(file_path) ~= "string" or trim(file_path) == "" then
+		error("path is required")
+	end
+	tern.process.run(
+		{ "node", DIR .. "/transcript.js", "--agent", trim(agent), "--path", file_path },
+		{ timeout_ms = 25000 },
+		function(r)
+			if call.cancelled then return end
+			if r.status ~= 0 then
+				call:fail("transcript failed: " .. (r.stderr or ""):sub(1, 200))
+				return
+			end
+			call:reply(r.stdout or "")
+		end
+	)
+	return call:wait(30000)
 end)

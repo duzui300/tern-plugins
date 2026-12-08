@@ -5,13 +5,43 @@ const path = require('path');
 const os = require('os');
 const { fileURLToPath } = require('url');
 
+const args = process.argv.slice(2);
+const NDJSON = args.includes('--ndjson');
 const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+const pluginDataDir = process.env.TERN_PLUGIN_DATA || '';
+const cachePath = pluginDataDir ? path.join(pluginDataDir, 'scan-cache.json') : '';
+const CACHE_VERSION = 1;
+const HEAD_BYTES = 262144;
+const TAIL_BYTES = 131072;
+
 const out = [];
 
 function readdir(d) {
   try { return fs.readdirSync(d, { withFileTypes: true }); } catch { return []; }
 }
-function stat(p) { try { return fs.statSync(p); } catch { return null; } }
+
+function stat(p) {
+  try { return fs.statSync(p); } catch { return null; }
+}
+
+function normalizeCwd(p) {
+  if (!p) return '';
+  let s = String(p).trim();
+  if (!s) return '';
+  if (/^[a-zA-Z]:[\\/]/.test(s)) {
+    s = s[0].toUpperCase() + ':' + s.slice(2).replace(/\//g, '\\');
+    while (s.length > 3 && s.endsWith('\\')) s = s.slice(0, -1);
+    return s;
+  }
+  if (process.platform === 'win32') {
+    s = s.replace(/\//g, '\\');
+    if (s.length > 1 && !s.endsWith(':\\')) s = s.replace(/\\+$/, '');
+  } else if (s.length > 1) {
+    s = s.replace(/\/+$/, '');
+  }
+  return s;
+}
+
 function headText(p, max) {
   let fd;
   try {
@@ -19,8 +49,65 @@ function headText(p, max) {
     const buf = Buffer.alloc(max || 65536);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
     return buf.toString('utf8', 0, n);
-  } catch { return ''; }
+  } catch { return null; }
   finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+
+function tailText(p, max, fileSize) {
+  let size = fileSize;
+  if (size === undefined) {
+    const st = stat(p);
+    if (!st) return null;
+    size = st.size;
+  }
+  if (size <= 0) return '';
+  let fd;
+  try {
+    fd = fs.openSync(p, 'r');
+    const len = Math.min(max, size);
+    const start = Math.max(0, size - len);
+    const buf = Buffer.alloc(len);
+    const n = fs.readSync(fd, buf, 0, len, start);
+    const raw = buf.toString('utf8', 0, n);
+    if (start > 0) {
+      const nl = raw.indexOf('\n');
+      return nl >= 0 ? raw.slice(nl + 1) : '';
+    }
+    return raw;
+  } catch { return null; }
+  finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+
+function readFullText(p) {
+  try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
+}
+
+function loadCache() {
+  if (!cachePath) return {};
+  try {
+    const raw = fs.readFileSync(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.version === CACHE_VERSION && parsed.files && typeof parsed.files === 'object') {
+      return parsed.files;
+    }
+  } catch {}
+  return {};
+}
+
+function saveCache(files) {
+  if (!cachePath) return;
+  const tmp = cachePath + '.tmp.' + process.pid + '.' + Date.now();
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify({ version: CACHE_VERSION, files }));
+    try {
+      fs.renameSync(tmp, cachePath);
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
 }
 
 function contentText(c, sep) {
@@ -35,39 +122,71 @@ function contentText(c, sep) {
 function clean(s) {
   return String(s || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
 }
+
 function isMetaPrompt(t) {
   return /^(\/|Set effort level to|Caveat: The messages below were generated|Name this chat from the user's first request|This session is being continued|<command-|<local-command|\[Request interrupted)/i.test(t);
 }
+
 function titleFrom(text) {
   const t = clean(text);
   if (!t || t.startsWith('<') || isMetaPrompt(t)) return '';
   return t;
 }
 
-function ompMeta(p) {
-  let id = '', cwd = '', title = '';
-  for (const line of headText(p, 65536).split('\n')) {
+function ompReadLines(text, acc) {
+  for (const line of text.split('\n')) {
     if (!line) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
-    if (o.type === 'title' && o.title) title = clean(o.title);
-    else if (o.type === 'session') {
-      id = o.id || id;
-      cwd = o.cwd || cwd;
-      if (!title && o.title) title = clean(o.title);
-    }
-    if (id && cwd && title) break;
-  }
-  if (!title) {
-    for (const line of headText(p, 262144).split('\n')) {
-      if (!line) continue;
-      let o; try { o = JSON.parse(line); } catch { continue; }
-      if (o.type === 'message' && o.message && o.message.role === 'user') {
-        const t = clean(contentText(o.message.content, ' '));
-        if (t) { title = t; break; }
+    if (o.type === 'title' && o.title) {
+      const t = clean(o.title);
+      if (t) acc.explicitTitle = t;
+    } else if (o.type === 'session') {
+      if (o.id) acc.id = o.id;
+      if (o.cwd) acc.cwd = o.cwd;
+      if (!acc.explicitTitle && o.title) {
+        const t = clean(o.title);
+        if (t) acc.explicitTitle = t;
       }
+    } else if (!acc.firstUser && o.type === 'message' && o.message && o.message.role === 'user') {
+      const t = clean(contentText(o.message.content, ' '));
+      if (t) acc.firstUser = t;
     }
   }
-  return { id, cwd, title };
+}
+
+function ompMeta(p, size) {
+  const head = headText(p, HEAD_BYTES);
+  if (head === null) return null;
+  const acc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  ompReadLines(head, acc);
+  if (size > HEAD_BYTES) {
+    const tail = tailText(p, TAIL_BYTES, size);
+    if (tail === null) return null;
+    ompReadLines(tail, acc);
+  }
+  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.id || !acc.cwd || !acc.explicitTitle)) {
+    const full = readFullText(p);
+    if (full === null) return null;
+    if (!acc.id || !acc.cwd || !acc.firstUser) {
+      const fullAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+      ompReadLines(full, fullAcc);
+      acc.id = fullAcc.id || acc.id;
+      acc.cwd = fullAcc.cwd || acc.cwd;
+      acc.explicitTitle = fullAcc.explicitTitle || acc.explicitTitle;
+      acc.firstUser = fullAcc.firstUser || acc.firstUser;
+    } else if (full.includes('"title"')) {
+      const titleAcc = { id: acc.id, cwd: acc.cwd, explicitTitle: '', firstUser: acc.firstUser };
+      for (const line of full.split('\n')) {
+        if (line && line.includes('"title"')) ompReadLines(line, titleAcc);
+      }
+      acc.explicitTitle = titleAcc.explicitTitle || acc.explicitTitle;
+    }
+  }
+  return {
+    id: acc.id,
+    cwd: normalizeCwd(acc.cwd),
+    title: acc.explicitTitle || acc.firstUser || '',
+  };
 }
 
 function carlyUserText(t) {
@@ -76,20 +195,60 @@ function carlyUserText(t) {
     .replace(/<attachment\b[^>]*>[\s\S]*?<\/attachment>/g, ' '));
 }
 
-function carlyMeta(p) {
-  let id = '', cwd = '', title = '';
-  for (const line of headText(p, 262144).split('\n')) {
+function carlyReadLines(text, acc) {
+  for (const line of text.split('\n')) {
     if (!line) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
-    if (o.type === 'title' && o.title) title = clean(o.title);
-    else if (o.type === 'session') { id = o.id || id; cwd = o.cwd || cwd; }
-    if (!title && o.type === 'message' && o.message && o.message.role === 'user') {
+    if (o.type === 'title' && o.title) {
+      const t = clean(o.title);
+      if (t) acc.explicitTitle = t;
+    } else if (o.type === 'session') {
+      if (o.id) acc.id = o.id;
+      if (o.cwd) acc.cwd = o.cwd;
+      if (!acc.explicitTitle && o.title) {
+        const t = clean(o.title);
+        if (t) acc.explicitTitle = t;
+      }
+    } else if (!acc.firstUser && o.type === 'message' && o.message && o.message.role === 'user') {
       const t = carlyUserText(contentText(o.message.content, ' '));
-      if (t) title = t;
+      if (t) acc.firstUser = t;
     }
-    if (id && cwd && title) break;
   }
-  return { id, cwd, title };
+}
+
+function carlyMeta(p, size) {
+  const head = headText(p, HEAD_BYTES);
+  if (head === null) return null;
+  const acc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  carlyReadLines(head, acc);
+  if (size > HEAD_BYTES) {
+    const tail = tailText(p, TAIL_BYTES, size);
+    if (tail === null) return null;
+    carlyReadLines(tail, acc);
+  }
+  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.id || !acc.cwd || !acc.explicitTitle)) {
+    const full = readFullText(p);
+    if (full === null) return null;
+    if (!acc.id || !acc.cwd || !acc.firstUser) {
+      const fullAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+      carlyReadLines(full, fullAcc);
+      acc.id = fullAcc.id || acc.id;
+      acc.cwd = fullAcc.cwd || acc.cwd;
+      acc.explicitTitle = fullAcc.explicitTitle || acc.explicitTitle;
+      acc.firstUser = fullAcc.firstUser || acc.firstUser;
+    } else if (full.includes('"title"')) {
+      const titleAcc = { id: acc.id, cwd: acc.cwd, explicitTitle: '', firstUser: acc.firstUser };
+      for (const line of full.split('\n')) {
+        if (line && line.includes('"title"')) carlyReadLines(line, titleAcc);
+      }
+      acc.explicitTitle = titleAcc.explicitTitle || acc.explicitTitle;
+    }
+  }
+  return {
+    id: acc.id,
+    cwd: normalizeCwd(acc.cwd),
+    title: acc.explicitTitle || acc.firstUser || '',
+  };
 }
 
 function carlySessionsDir() {
@@ -102,43 +261,114 @@ function carlySessionsDir() {
   return '';
 }
 
-function claudeReadMeta(text) {
-  let title = '', cwd = '', summary = '';
+function claudeReadLines(text, acc) {
   for (const line of text.split('\n')) {
     if (!line) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
-    if (!cwd && typeof o.cwd === 'string') cwd = o.cwd;
-    if (!summary && o.type === 'summary' && typeof o.summary === 'string') summary = clean(o.summary);
-    if (!title && o.type === 'user' && !o.isSidechain && !o.isMeta && o.message) {
+    if (!acc.cwd && typeof o.cwd === 'string' && o.cwd) acc.cwd = o.cwd;
+    if ((o.type === 'custom-title' || o.type === 'title') && typeof (o.customTitle || o.title) === 'string') {
+      const ct = clean(o.customTitle || o.title);
+      if (ct) acc.customTitle = ct;
+    } else if (o.type === 'summary' && typeof o.summary === 'string') {
+      const s = clean(o.summary);
+      if (s) acc.summary = s;
+    } else if (!acc.firstUser && o.type === 'user' && !o.isSidechain && !o.isMeta && o.message) {
       const t = titleFrom(contentText(o.message.content, ' '));
-      if (t) title = t;
+      if (t) acc.firstUser = t;
     }
-    if (title && cwd) break;
   }
-  return { title, cwd, summary };
 }
 
 function claudeMeta(p, size) {
-  let meta = claudeReadMeta(headText(p, 262144));
-  if ((!meta.title || !meta.cwd) && size && size <= 2 * 1024 * 1024) {
-    try { meta = claudeReadMeta(fs.readFileSync(p, 'utf8')); } catch {}
+  const head = headText(p, HEAD_BYTES);
+  if (head === null) return null;
+  const acc = { cwd: '', customTitle: '', summary: '', firstUser: '' };
+  claudeReadLines(head, acc);
+  if (size > HEAD_BYTES) {
+    const tail = tailText(p, TAIL_BYTES, size);
+    if (tail === null) return null;
+    claudeReadLines(tail, acc);
   }
-  return meta;
+  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.cwd || !acc.customTitle)) {
+    const full = readFullText(p);
+    if (full === null) return null;
+    if (!acc.cwd || !acc.firstUser) {
+      const fullAcc = { cwd: '', customTitle: '', summary: '', firstUser: '' };
+      claudeReadLines(full, fullAcc);
+      acc.cwd = fullAcc.cwd || acc.cwd;
+      acc.customTitle = fullAcc.customTitle || acc.customTitle;
+      acc.summary = fullAcc.summary || acc.summary;
+      acc.firstUser = fullAcc.firstUser || acc.firstUser;
+    } else if (full.includes('"custom-title"') || full.includes('"summary"') || full.includes('"title"')) {
+      const titleAcc = { cwd: acc.cwd, customTitle: '', summary: '', firstUser: acc.firstUser };
+      for (const line of full.split('\n')) {
+        if (!line) continue;
+        if (!line.includes('"custom-title"') && !line.includes('"summary"') && !line.includes('"title"')) continue;
+        claudeReadLines(line, titleAcc);
+      }
+      acc.customTitle = titleAcc.customTitle || acc.customTitle;
+      acc.summary = titleAcc.summary || acc.summary;
+    }
+  }
+  return {
+    cwd: normalizeCwd(acc.cwd),
+    title: acc.customTitle || acc.summary || acc.firstUser || '',
+  };
 }
 
-function piMeta(p) {
-  let id = '', cwd = '', title = '';
-  for (const line of headText(p, 262144).split('\n')) {
+function piReadLines(text, acc) {
+  for (const line of text.split('\n')) {
     if (!line) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
-    if (o.type === 'session') { id = o.id || id; cwd = o.cwd || cwd; }
-    if (!title && o.type === 'message' && o.message && o.message.role === 'user') {
+    if (o.type === 'title' && o.title) {
+      const t = clean(o.title);
+      if (t) acc.explicitTitle = t;
+    } else if (o.type === 'session_info' && o.name) {
+      const t = clean(o.name);
+      if (t) acc.explicitTitle = t;
+    } else if (o.type === 'session') {
+      if (o.id) acc.id = o.id;
+      if (o.cwd) acc.cwd = o.cwd;
+    } else if (!acc.firstUser && o.type === 'message' && o.message && o.message.role === 'user') {
       const t = clean(contentText(o.message.content, ' '));
-      if (t) title = t;
+      if (t) acc.firstUser = t;
     }
-    if (id && cwd && title) break;
   }
-  return { id, cwd, title };
+}
+
+function piMeta(p, size) {
+  const head = headText(p, HEAD_BYTES);
+  if (head === null) return null;
+  const acc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  piReadLines(head, acc);
+  if (size > HEAD_BYTES) {
+    const tail = tailText(p, TAIL_BYTES, size);
+    if (tail === null) return null;
+    piReadLines(tail, acc);
+  }
+  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.id || !acc.cwd || !acc.explicitTitle)) {
+    const full = readFullText(p);
+    if (full === null) return null;
+    if (!acc.id || !acc.cwd || !acc.firstUser) {
+      const fullAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+      piReadLines(full, fullAcc);
+      acc.id = fullAcc.id || acc.id;
+      acc.cwd = fullAcc.cwd || acc.cwd;
+      acc.explicitTitle = fullAcc.explicitTitle || acc.explicitTitle;
+      acc.firstUser = fullAcc.firstUser || acc.firstUser;
+    } else if (full.includes('"title"') || full.includes('"session_info"')) {
+      const titleAcc = { id: acc.id, cwd: acc.cwd, explicitTitle: '', firstUser: acc.firstUser };
+      for (const line of full.split('\n')) {
+        if (line && (line.includes('"title"') || line.includes('"session_info"'))) piReadLines(line, titleAcc);
+      }
+      acc.explicitTitle = titleAcc.explicitTitle || acc.explicitTitle;
+    }
+  }
+  return {
+    id: acc.id,
+    cwd: normalizeCwd(acc.cwd),
+    title: acc.explicitTitle || acc.firstUser || '',
+  };
 }
 
 function parseTime(s) {
@@ -158,11 +388,7 @@ function firstWorkspace(s) {
     } else {
       try { u = decodeURIComponent(u); } catch {}
     }
-    if (process.platform === 'win32') {
-      u = u.replace(/\//g, '\\');
-      if (/^[a-z]:\\/i.test(u)) u = u[0].toUpperCase() + u.slice(1);
-    }
-    return u;
+    return normalizeCwd(u);
   } catch { return ''; }
 }
 
@@ -174,18 +400,37 @@ function stripMeta(t) {
     .trim();
 }
 
+function numericChunkCompare(a, b) {
+  const na = a.match(/\d+/g);
+  const nb = b.match(/\d+/g);
+  if (na && nb) {
+    const len = Math.min(na.length, nb.length);
+    for (let i = 0; i < len; i++) {
+      const diff = Number(na[i]) - Number(nb[i]);
+      if (diff !== 0) return diff;
+    }
+    if (na.length !== nb.length) return na.length - nb.length;
+  }
+  return a.localeCompare(b);
+}
+
 function agyTranscriptFiles(brain) {
   const single = path.join(brain, '.system_generated', 'logs', 'transcript_full.jsonl');
   if (fs.existsSync(single)) return [single];
   const dir = path.join(brain, '.system_generated', 'logs', 'chunks', 'transcript_full');
   try {
-    return fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort().map(f => path.join(dir, f));
+    return fs.readdirSync(dir)
+      .filter(f => f.endsWith('.jsonl'))
+      .sort(numericChunkCompare)
+      .map(f => path.join(dir, f));
   } catch { return []; }
 }
 
 function agyFirstUser(brain) {
   for (const f of agyTranscriptFiles(brain)) {
-    for (const line of headText(f, 262144).split('\n')) {
+    const head = headText(f, HEAD_BYTES);
+    if (!head) continue;
+    for (const line of head.split('\n')) {
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (o.type === 'USER_INPUT') {
         const t = clean(stripMeta(o.content));
@@ -196,13 +441,48 @@ function agyFirstUser(brain) {
   return '';
 }
 
-// conversationId -> workspace, from the CLI prompt history.
-const agyWorkspace = new Map();
-for (const h of [path.join(home, '.gemini', 'antigravity-cli', 'history.jsonl'), path.join(home, '.gemini', 'antigravity', 'history.jsonl')]) {
-  for (const line of headText(h, 1024 * 1024).split('\n')) {
-    let o; try { o = JSON.parse(line); } catch { continue; }
-    if (o.conversationId && o.workspace && !agyWorkspace.has(o.conversationId)) agyWorkspace.set(o.conversationId, o.workspace);
+function loadAgyHistoryWorkspaces() {
+  const map = new Map();
+  for (const h of [
+    path.join(home, '.gemini', 'antigravity', 'history.jsonl'),
+    path.join(home, '.gemini', 'antigravity-cli', 'history.jsonl'),
+  ]) {
+    const tail = tailText(h, 1024 * 1024);
+    if (!tail) continue;
+    for (const line of tail.split('\n')) {
+      if (!line) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o.conversationId && o.workspace) {
+        map.set(o.conversationId, normalizeCwd(o.workspace));
+      }
+    }
   }
+  return map;
+}
+
+function emit(row) {
+  if (NDJSON) {
+    process.stdout.write(JSON.stringify(row) + '\n');
+  } else {
+    out.push(row);
+  }
+}
+
+const prevCache = loadCache();
+const nextCache = {};
+let cacheDirty = false;
+
+function cachedMeta(filePath, st, parseFn) {
+  const prev = prevCache[filePath];
+  if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && prev.meta) {
+    nextCache[filePath] = prev;
+    return prev.meta;
+  }
+  const meta = parseFn(filePath, st.size);
+  if (!meta) return null;
+  nextCache[filePath] = { mtimeMs: st.mtimeMs, size: st.size, meta };
+  cacheDirty = true;
+  return meta;
 }
 
 const claudeBase = path.join(home, '.claude', 'projects');
@@ -214,13 +494,14 @@ for (const proj of readdir(claudeBase)) {
     const p = path.join(dir, f.name);
     const st = stat(p);
     if (!st) continue;
-    const m = claudeMeta(p, st.size);
-    const title = m.title || m.summary || '';
-    out.push({
+    const m = cachedMeta(p, st, claudeMeta);
+    if (!m) continue;
+    const title = m.title || '';
+    emit({
       agent: 'claude',
       id: f.name.slice(0, -6),
       title,
-      cwd: m.cwd,
+      cwd: normalizeCwd(m.cwd),
       path: p,
       time: st.mtimeMs,
       preview: title,
@@ -237,12 +518,13 @@ for (const proj of readdir(piBase)) {
     const p = path.join(dir, f.name);
     const st = stat(p);
     if (!st) continue;
-    const m = piMeta(p);
-    out.push({
+    const m = cachedMeta(p, st, piMeta);
+    if (!m) continue;
+    emit({
       agent: 'pi',
       id: m.id || f.name.replace(/^.*_/, '').replace(/\.jsonl$/, ''),
       title: m.title || '',
-      cwd: m.cwd,
+      cwd: normalizeCwd(m.cwd),
       path: p,
       time: st.mtimeMs,
       preview: m.title || '',
@@ -259,13 +541,13 @@ for (const proj of readdir(ompBase)) {
     const p = path.join(dir, f.name);
     const st = stat(p);
     if (!st) continue;
-    const m = ompMeta(p);
-    if (!m.id) continue;
-    out.push({
+    const m = cachedMeta(p, st, ompMeta);
+    if (!m || !m.id) continue;
+    emit({
       agent: 'omp',
       id: m.id,
       title: m.title || '',
-      cwd: m.cwd,
+      cwd: normalizeCwd(m.cwd),
       path: p,
       time: st.mtimeMs,
       preview: m.title || '',
@@ -280,13 +562,14 @@ if (carlyBase) {
     const p = path.join(carlyBase, f.name);
     const st = stat(p);
     if (!st) continue;
-    const m = carlyMeta(p);
+    const m = cachedMeta(p, st, carlyMeta);
+    if (!m) continue;
     const id = m.id || f.name.replace(/\.jsonl$/, '').split('_').pop();
-    out.push({
+    emit({
       agent: 'carly',
       id,
       title: m.title || '',
-      cwd: m.cwd,
+      cwd: normalizeCwd(m.cwd),
       path: p,
       time: st.mtimeMs,
       preview: m.title || '',
@@ -294,9 +577,13 @@ if (carlyBase) {
   }
 }
 
+const agyWorkspaceByConversationId = loadAgyHistoryWorkspaces();
+
 let sqlite = null;
 try { sqlite = require('node:sqlite'); }
-catch { process.stderr.write('warning: node:sqlite is unavailable; Antigravity sessions are skipped. Node.js 22.13 or newer is required.\n'); }
+catch {
+  process.stderr.write('warning: node:sqlite is unavailable; Antigravity sessions are skipped. Node.js 22.13 or newer is required.\n');
+}
 if (sqlite) {
   const seen = new Map();
   const roots = [
@@ -317,27 +604,40 @@ if (sqlite) {
       if (!id || !/^[A-Za-z0-9._-]+$/.test(id)) continue;
       const brain = path.join(root, 'brain', id);
       const hasTranscript = fs.existsSync(path.join(brain, '.system_generated'));
+      const time = parseTime(r.last_modified_time);
       const prev = seen.get(id);
-      if (prev && (prev.hasTranscript || !hasTranscript)) continue;
+      if (prev) {
+        if (prev.hasTranscript && !hasTranscript) continue;
+        if (prev.hasTranscript === hasTranscript && prev.time >= time) continue;
+      }
       let title = clean(r.title) || clean(r.preview);
       if (!title && hasTranscript) title = agyFirstUser(brain);
       let cwd = firstWorkspace(r.workspace_uris);
-      if (!cwd) cwd = agyWorkspace.get(id) || '';
+      if (!cwd) cwd = agyWorkspaceByConversationId.get(id) || '';
       seen.set(id, {
         agent: 'antigravity',
         id,
         title: title || (hasTranscript ? '(untitled)' : '(no transcript)'),
         preview: clean(r.preview),
-        cwd,
+        cwd: normalizeCwd(cwd),
         path: brain,
-        time: parseTime(r.last_modified_time),
+        time,
         project: r.project_id || '',
         hasTranscript,
       });
     }
   }
-  for (const r of seen.values()) { delete r.hasTranscript; out.push(r); }
+  for (const r of seen.values()) {
+    delete r.hasTranscript;
+    emit(r);
+  }
 }
 
-out.sort((a, b) => (b.time || 0) - (a.time || 0));
-process.stdout.write(JSON.stringify(out));
+if (cachePath && (cacheDirty || Object.keys(prevCache).length !== Object.keys(nextCache).length)) {
+  saveCache(nextCache);
+}
+
+if (!NDJSON) {
+  out.sort((a, b) => (b.time || 0) - (a.time || 0));
+  process.stdout.write(JSON.stringify(out));
+}
