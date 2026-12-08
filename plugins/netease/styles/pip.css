@@ -1,4 +1,3 @@
-/* Picture in picture: the cover alone, and the details only while the pointer is over it. */
 .tn-pane.pip [data-surface='plugin.netease.player'] {
 	&.sf-main {
 		flex: 1 1 auto;
@@ -9,7 +8,9 @@
 		padding: 0;
 		position: relative;
 	}
-	&.sf-dock {
+
+	&.sf-dock,
+	&.sf-layer {
 		display: none;
 	}
 
@@ -30,24 +31,30 @@
 
 		.sf-img,
 		.sf-img-frame {
+			background-position: center;
+			background-size: cover;
 			border-radius: 0;
 			box-shadow: none;
 			height: 100%;
 			max-width: none;
 			object-fit: cover;
-			background-position: center;
-			background-size: cover;
 			width: 100%;
 		}
 	}
 	[data-role~='netease-player__backdrop'][data-role~='netease-player__cover--empty'] {
 		background: var(--sf-shade);
+		color: var(--t4);
 		display: grid;
 		place-items: center;
+
+		.ico {
+			height: 36px;
+			width: 36px;
+		}
 	}
 
 	[data-role~='netease-player__scrim'] {
-		background: linear-gradient(rgb(0 0 0 / 0%), rgb(0 0 0 / 50%) 45%, rgb(0 0 0 / 82%));
+		background: linear-gradient(rgb(0 0 0 / 0%), rgb(0 0 0 / 52%) 42%, rgb(0 0 0 / 84%));
 		display: block;
 		inset: 0;
 		opacity: 0;
@@ -57,8 +64,12 @@
 	}
 
 	[data-role~='netease-player__body'] {
+		align-items: center;
+		box-sizing: border-box;
 		display: flex;
+		flex-direction: column;
 		gap: 8px;
+		height: auto;
 		inset: 0;
 		justify-content: flex-end;
 		opacity: 0;
@@ -66,31 +77,39 @@
 		pointer-events: none;
 		position: absolute;
 		transition: opacity 0.16s var(--ease);
+		width: auto;
 	}
-
 
 	[data-role~='netease-player__art'],
 	[data-role~='netease-player__album'],
-	[data-role~='netease-player__volume'] {
+	[data-role~='netease-player__volume'],
+	[data-role~='netease-player__actions'] {
 		display: none;
 	}
 
 	[data-role~='netease-player__hero'] {
 		gap: 0;
+		justify-content: center;
+		width: 100%;
 	}
 	[data-role~='netease-player__meta'] {
+		align-items: center;
 		gap: 1px;
+		text-align: center;
+		width: 100%;
 	}
 	[data-role~='netease-player__title'] {
-		font-size: 1.05em;
+		font-size: 1.02em;
 		font-weight: 700;
 		line-height: 1.25;
 	}
 	[data-role~='netease-player__artist'] {
-		font-size: 0.9em;
+		color: rgb(255 255 255 / 86%);
+		font-size: 0.88em;
 	}
 	[data-role~='netease-player__title'],
 	[data-role~='netease-player__artist'] {
+		max-width: 100%;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -111,24 +130,58 @@
 	}
 
 	[data-role~='netease-player__controls'] {
+		align-items: center;
+		display: flex;
 		gap: 20px;
 		justify-content: center;
+		width: 100%;
 	}
-	[data-role~='netease-player__button'] {
-		--netease-button-hover-background: rgb(255 255 255 / 18%);
-		--netease-button-hover-color: #fff;
-		color: rgb(255 255 255 / 88%);
+	.sf-button[data-role~='netease-player__button'] {
+		background: transparent;
+		color: rgb(255 255 255 / 90%);
+		height: 30px;
+		width: 30px;
+
+		&:hover {
+			background: rgb(255 255 255 / 18%);
+			color: #fff;
+		}
+		&.on {
+			background: rgb(255 255 255 / 22%);
+			color: #fff;
+		}
+		.sf-btn-ic .ico {
+			height: 16px;
+			width: 16px;
+		}
 	}
-	[data-role~='netease-player__button--play'] {
-		--netease-button-hover-background: #fff;
-		--netease-button-hover-color: #000;
+	.sf-button[data-role~='netease-player__button--play'] {
 		--netease-play-size: 36px;
 		background: #fff;
 		color: #000;
+		height: var(--netease-play-size);
+		width: var(--netease-play-size);
+
+		&:hover {
+			background: #fff;
+			color: #000;
+		}
+		.sf-btn-ic .ico {
+			height: 18px;
+			width: 18px;
+		}
+	}
+	.sf-button[data-role~='netease-player__pip-mute'] {
+		background: rgb(0 0 0 / 38%);
+		display: inline-flex;
+		height: 28px;
+		position: absolute;
+		right: 10px;
+		top: 10px;
+		width: 28px;
 	}
 }
 
-/* The pointer anywhere on the pane brings the details back. */
 .tn-pane.pip [data-surface='plugin.netease.player']:hover [data-role~='netease-player__scrim'],
 .tn-pane.pip [data-surface='plugin.netease.player']:hover [data-role~='netease-player__body'] {
 	opacity: 1;

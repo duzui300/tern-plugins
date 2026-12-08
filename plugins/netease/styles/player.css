@@ -1,8 +1,6 @@
-/* The docked player: one centered column — cover and title, transport, volume. */
 [data-surface='plugin.netease.player'] {
-	--netease-cover: 104px;
+	--netease-cover: 108px;
 
-	/* centre the whole player in the pane, whatever its size */
 	&.sf-main,
 	[data-role~='netease-player__main'] {
 		display: flex;
@@ -21,8 +19,8 @@
 		height: 100%;
 		justify-content: center;
 		margin: 0 auto;
-		max-width: 440px;
-		padding: 16px;
+		max-width: 460px;
+		padding: 18px;
 		width: 100%;
 	}
 
@@ -30,7 +28,7 @@
 		align-items: center;
 		display: flex;
 		flex-direction: column;
-		gap: 18px;
+		gap: 16px;
 		width: 100%;
 	}
 
@@ -46,14 +44,20 @@
 		align-items: center;
 		flex-direction: column;
 		gap: 12px;
+
+		[data-role~='netease-player__meta'] {
+			align-items: center;
+			text-align: center;
+			width: 100%;
+		}
 	}
 
 	[data-role~='netease-player__art'] {
 		border-radius: 10px;
 		box-shadow: 0 12px 28px rgb(0 0 0 / 24%);
-		cursor: pointer;
 		flex: none;
 		height: var(--netease-cover);
+		overflow: hidden;
 		width: var(--netease-cover);
 	}
 	[data-role~='netease-player__art'] .sf-img-frame {
@@ -62,10 +66,10 @@
 		width: 100%;
 	}
 	[data-role~='netease-player__art'] .sf-img {
-		height: 100%;
-		object-fit: cover;
 		background-position: center;
 		background-size: cover;
+		height: 100%;
+		object-fit: cover;
 		width: 100%;
 	}
 	[data-role~='netease-player__art'][data-role~='netease-player__cover--empty'] {
@@ -81,14 +85,15 @@
 	}
 
 	[data-role~='netease-player__backdrop'],
-	[data-role~='netease-player__scrim'] {
+	[data-role~='netease-player__scrim'],
+	[data-role~='netease-player__pip-mute'] {
 		display: none;
 	}
 
 	[data-role~='netease-player__meta'] {
 		display: flex;
 		flex-direction: column;
-		gap: 3px;
+		gap: 4px;
 		min-width: 0;
 	}
 	[data-role~='netease-player__title'] {
@@ -99,15 +104,20 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	[data-role~='netease-player__artist'],
-	[data-role~='netease-player__album'] {
+	[data-role~='netease-player__artist'] {
+		color: var(--t2);
+		font-size: 0.96em;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
 	[data-role~='netease-player__album'] {
-		font-size: 0.9em;
+		font-size: 0.88em;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
+
 	[data-role~='netease-player__hints'] {
 		font-size: 0.85em;
 		text-align: center;
@@ -116,5 +126,21 @@
 		align-items: center;
 		gap: 4px;
 		width: 100%;
+	}
+
+	[data-role~='netease-lyrics__lines'] {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+	[data-role~='netease-lyrics__line'] {
+		font-size: 0.96em;
+		line-height: 1.6;
+		padding: 1px 0;
+	}
+	[data-role~='netease-lyrics__trans'] {
+		font-size: 0.86em;
+		line-height: 1.45;
+		margin-bottom: 6px;
 	}
 }

@@ -1,8 +1,8 @@
 schema = 1
 id = "netease"
 name = "NetEase"
-version = "0.1.0"
-description = "Now playing and playback controls for the NetEase Cloud Music desktop app. No login."
+version = "0.2.0"
+description = "Now playing, lyrics, widget bar card, Carly tools, and playback controls for NetEase Cloud Music. No login."
 icon = "wave"
 host = "src/host.luau"
 window = "src/window.luau"

@@ -2,195 +2,279 @@
 
 local netease = {}
 
-export type Caps = {
-	play: boolean,
-	next: boolean,
-	prev: boolean,
-	volume: boolean,
-	mute: boolean,
-}
-
-export type Player = {
-	backend: string,
-	beat: number,
-	seq: number,
+export type PlayerState = {
 	running: boolean,
-	status: string,
+	playing: boolean,
 	title: string,
 	artist: string,
 	track: string,
-	pos_seq: number,
 	volume: number?,
 	muted: boolean?,
-	can: Caps,
-	ack: string?,
-	error: string?,
+	peak: number,
 	problem: string?,
 }
 
-local DATA = tern.plugin.data
+export type Snapshot = {
+	running: boolean,
+	playing: boolean,
+	title: string,
+	artist: string,
+	album: string?,
+	duration: number?,
+	song_id: number?,
+	volume: number?,
+	muted: boolean?,
+	updated_at: number,
+}
+
+export type PipPref = {
+	corner: Corner?,
+	docked: boolean?,
+}
+
+export type BinaryCallback = (exe: string?, err: string?, cx: WindowCx?) -> ()
+export type CmdCallback = (ok: boolean, err: string?, cx: WindowCx?) -> ()
+
+netease.KV_NOW_PLAYING = "now_playing"
+netease.KV_PIP_PREF = "pip_pref"
+netease.KV_META_CACHE = "meta_cache"
+
 local SEP = if string.find(tern.plugin.dir, "\\", 1, true) then "\\" else "/"
-local STATE = DATA .. SEP .. "state.txt"
-local LEASE = DATA .. SEP .. "lease"
-local CMD = DATA .. SEP .. "cmd"
-local LOG = DATA .. SEP .. "helper.log"
+local BIN_DIR = tern.plugin.data .. SEP .. "bin"
+local CS_PATH = table.concat({ tern.plugin.dir, "helpers", "windows", "netease.cs" }, SEP)
+local MAX_CS_BYTES = 256 * 1024
 
-local STALE_S = 6
-local LEASE_EVERY_S = 10
-local RESPAWN_AFTER_S = 15
+local cached_exe: string? = nil
+local building = false
+local build_seq = 0
+local build_waiters: { BinaryCallback } = {}
 
-local function path(...: string): string
-	return table.concat({ tern.plugin.dir, ... }, SEP)
+local function trim(s: string): string
+	return string.match(s, "^%s*(.-)%s*$") or ""
 end
 
-local function str(raw: string?): string?
-	return if raw == nil or raw == "" then nil else raw
-end
-
-local function num(raw: string?): number?
-	return if raw == nil or raw == "" then nil else tonumber(raw)
-end
-
-local function flag(raw: string?): boolean?
-	if raw == "1" then
-		return true
-	elseif raw == "0" then
-		return false
+local function find_csc(): string?
+	local root = tern.getenv("SystemRoot") or "C:\\Windows"
+	local candidates = {
+		root .. "\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe",
+		root .. "\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe",
+	}
+	for _, candidate in candidates do
+		if tern.fs.exists(candidate) then
+			return candidate
+		end
 	end
 	return nil
 end
 
-function netease.parse(text: string): Player?
-	local fields: { [string]: string } = {}
-	for line in string.gmatch(text, "[^\n]+") do
-		local key, value = string.match(line, "^([%w_]+)=(.*)$")
-		if key and value then
-			fields[key] = (string.gsub(value, "\r$", ""))
+local function prune_stale_binaries(keep_name: string, current_hash12: string)
+	local ok, entries = pcall(tern.fs.list, BIN_DIR)
+	if not ok or type(entries) ~= "table" then
+		return
+	end
+	local current_tmp_prefix = "tern-netease-" .. current_hash12 .. "."
+	for _, name in entries do
+		local is_current_tmp = string.sub(name, 1, #current_tmp_prefix) == current_tmp_prefix
+		local is_old_exe = string.sub(name, 1, 13) == "tern-netease-"
+			and name ~= keep_name
+			and not is_current_tmp
+			and (string.sub(name, -4) == ".exe" or string.sub(name, -6) == ".stage")
+		local is_legacy_dll = string.sub(name, 1, 11) == "TernNetease" and string.sub(name, -4) == ".dll"
+		if is_old_exe or is_legacy_dll then
+			pcall(tern.fs.remove, BIN_DIR .. SEP .. name)
 		end
 	end
-	if fields.v ~= "1" then
-		return nil
+end
+
+local function resolve_target(): (string?, string?, string?, string?)
+	local ok, source = pcall(tern.fs.read, CS_PATH, MAX_CS_BYTES)
+	if not ok or type(source) ~= "string" or source == "" then
+		return nil, nil, nil, "Could not read NetEase helper source: " .. tostring(source)
 	end
-	return {
-		backend = fields.backend or "?",
-		beat = num(fields.beat) or 0,
-		seq = num(fields.seq) or 0,
-		running = fields.running == "1",
-		status = fields.status or "",
-		title = fields.title or "",
-		artist = fields.artist or "",
-		track = fields.track_id or "",
-		pos_seq = num(fields.pos_seq) or 0,
-		volume = num(fields.volume),
-		muted = flag(fields.muted),
-		can = {
-			play = fields.can_play == "1",
-			next = fields.can_next == "1",
-			prev = fields.can_prev == "1",
-			volume = fields.can_volume == "1",
-			mute = fields.can_mute == "1",
-		},
-		ack = str(fields.ack),
-		error = str(fields.error),
-		problem = str(fields.problem),
+	local hash12 = string.sub(tern.sha256(source), 1, 12)
+	local name = "tern-netease-" .. hash12 .. ".exe"
+	return BIN_DIR .. SEP .. name, name, hash12, nil
+end
+
+local function finish_build(exe: string?, err: string?, cx: WindowCx?)
+	building = false
+	local waiters = build_waiters
+	build_waiters = {}
+	for _, cb in waiters do
+		cb(exe, err, cx)
+	end
+end
+
+function netease.ensure_binary(cb: BinaryCallback, caller_cx: WindowCx?)
+	if tern.runtime.os ~= "windows" then
+		cb(nil, "NetEase Cloud Music control is only available on Windows.", caller_cx)
+		return
+	end
+
+	if cached_exe and tern.fs.exists(cached_exe) then
+		cb(cached_exe, nil, caller_cx)
+		return
+	end
+
+	local exe_path, exe_name, hash12, resolve_err = resolve_target()
+	if not exe_path or not exe_name or not hash12 then
+		cb(nil, resolve_err or "Could not resolve helper binary path.", caller_cx)
+		return
+	end
+
+	if tern.fs.exists(exe_path) then
+		cached_exe = exe_path
+		cb(exe_path, nil, caller_cx)
+		return
+	end
+
+	table.insert(build_waiters, cb)
+	if building then
+		return
+	end
+	building = true
+
+	local csc = find_csc()
+	if not csc then
+		finish_build(nil, "Microsoft .NET Framework 4.x csc.exe was not found.", caller_cx)
+		return
+	end
+
+	pcall(tern.fs.mkdir, tern.plugin.data)
+	pcall(tern.fs.mkdir, BIN_DIR)
+	prune_stale_binaries(exe_name, hash12)
+
+	build_seq += 1
+	local uniq = string.sub(
+		tern.sha256(tostring({}) .. ":" .. tostring(tern.now()) .. ":" .. tostring(build_seq) .. ":" .. tostring(math.random(1000000))),
+		1,
+		8
+	)
+	local tmp_exe = BIN_DIR .. SEP .. "tern-netease-" .. hash12 .. "." .. uniq .. ".tmp.exe"
+
+	local argv = {
+		csc,
+		"/nologo",
+		"/target:winexe",
+		"/optimize+",
+		"/out:" .. tmp_exe,
+		CS_PATH,
 	}
-end
 
-function netease.read(): Player?
-	local ok, text = pcall(tern.fs.read, STATE, 64 * 1024)
-	if not ok then
-		return nil
-	end
-	return netease.parse(text)
-end
+	local ok, spawn_err = pcall(function()
+		tern.process.run(argv, { timeout_ms = 30000 }, function(res: ProcessResult, csc_cx: WindowCx?)
+			if res.status ~= 0 or not tern.fs.exists(tmp_exe) then
+				pcall(tern.fs.remove, tmp_exe)
+				local detail = trim(if res.stderr ~= "" then res.stderr else res.stdout)
+				local msg = "Failed to compile NetEase helper (exit " .. tostring(res.status) .. ")."
+				if detail ~= "" then
+					msg ..= "\n" .. detail
+				end
+				finish_build(nil, msg, csc_cx)
+				return
+			end
 
-function netease.is_fresh(player: Player?): boolean
-	return player ~= nil and os.time() - player.beat <= STALE_S
-end
+			local install_ok, install_err = pcall(function()
+				tern.process.run({ tmp_exe, "--install", exe_path }, { timeout_ms = 10000 }, function(inst: ProcessResult, inst_cx: WindowCx?)
+					pcall(tern.fs.remove, tmp_exe)
+					if inst.status == 0 and tern.fs.exists(exe_path) then
+						cached_exe = exe_path
+						finish_build(exe_path, nil, inst_cx)
+						return
+					end
+					local detail = trim(if inst.stderr ~= "" then inst.stderr else inst.stdout)
+					local msg = "Failed to install NetEase helper (exit " .. tostring(inst.status) .. ")."
+					if detail ~= "" then
+						msg ..= "\n" .. detail
+					end
+					finish_build(nil, msg, inst_cx)
+				end)
+			end)
 
-local spawned_at = -math.huge
-local leased_at = -math.huge
-local spawn_problem: string? = nil
-
-local function helper_argv(): ({ string }?, string?)
-	local os_name = tern.runtime.os
-	if os_name == "windows" then
-		local root = tern.getenv("SystemRoot") or "C:\\Windows"
-		local wscript = root .. "\\System32\\wscript.exe"
-		local ps = root .. "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-		local script = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path("helpers", "windows", "netease.ps1"), "-Data", DATA }
-		local argv: { string }
-		if tern.fs.exists(wscript) then
-			-- Started directly powershell.exe opens a terminal window.
-			argv = { wscript, "//B", "//Nologo", path("helpers", "windows", "launch-hidden.js"), ps }
-		else
-			argv = { ps, "-WindowStyle", "Hidden" }
-		end
-		for _, part in script do
-			table.insert(argv, part)
-		end
-		return argv, nil
-	end
-	return nil, "NetEase control isn't available on " .. os_name .. "."
-end
-
-local function log_tail(): string?
-	local ok, text = pcall(tern.fs.read, LOG, 256 * 1024)
-	if not ok or text == "" then
-		return nil
-	end
-	local lines = {}
-	for line in string.gmatch(text, "[^\n]+") do
-		table.insert(lines, line)
-	end
-	return table.concat(lines, "\n", math.max(1, #lines - 2))
-end
-
-function netease.ensure(player: Player?): string?
-	local now = os.time()
-	if now - leased_at >= LEASE_EVERY_S then
-		if pcall(tern.fs.write, LEASE, tostring(now) .. "\n") then
-			leased_at = now
-		end
-	end
-	if netease.is_fresh(player) or now - spawned_at < RESPAWN_AFTER_S then
-		return spawn_problem
-	end
-	local argv, why = helper_argv()
-	if not argv then
-		spawn_problem = why
-		return why
-	end
-	spawned_at = now
-	local ok, err = pcall(function()
-		tern.process.run(argv, {}, function(result: ProcessResult, _)
-			if result.status ~= 0 and os.time() - spawned_at < 5 then
-				local detail = log_tail() or (result.stderr ~= "" and result.stderr) or nil
-				spawn_problem = "The NetEase helper stopped (exit " .. tostring(result.status) .. ")."
-					.. (if detail then "\n" .. detail else "")
+			if not install_ok then
+				pcall(tern.fs.remove, tmp_exe)
+				finish_build(nil, "Could not install NetEase helper: " .. tostring(install_err), csc_cx)
 			end
 		end)
 	end)
-	spawn_problem = if ok then nil else "Could not start the NetEase helper: " .. tostring(err)
-	return spawn_problem
+
+	if not ok then
+		pcall(tern.fs.remove, tmp_exe)
+		finish_build(nil, "Could not start csc.exe: " .. tostring(spawn_err), caller_cx)
+	end
 end
 
-function netease.retry()
-	spawn_problem = nil
-	spawned_at = -math.huge
+function netease.run_cmd(op: string, value: number?, cb: CmdCallback, caller_cx: WindowCx?)
+	netease.ensure_binary(function(exe: string?, build_err: string?, build_cx: WindowCx?)
+		if not exe then
+			cb(false, build_err or "NetEase helper is unavailable.", build_cx)
+			return
+		end
+		local argv = { exe, "--cmd", op }
+		if value ~= nil then
+			table.insert(argv, tostring(value))
+		end
+		local ok, spawn_err = pcall(function()
+			tern.process.run(argv, { timeout_ms = 5000 }, function(res: ProcessResult, cx: WindowCx?)
+				if res.status == 0 then
+					cb(true, nil, cx)
+					return
+				end
+				local err = trim(res.stderr)
+				if err == "" and res.stdout ~= "" then
+					local dec_ok, parsed = pcall(tern.json.decode, trim(res.stdout))
+					if dec_ok and type(parsed) == "table" and type(parsed.error) == "string" and parsed.error ~= "" then
+						err = parsed.error
+					end
+				end
+				if err == "" then
+					err = if res.timed_out then "NetEase helper timed out." else "NetEase helper failed (exit " .. tostring(res.status) .. ")."
+				end
+				cb(false, err, cx)
+			end)
+		end)
+		if not ok then
+			cb(false, "Could not run NetEase helper: " .. tostring(spawn_err), build_cx)
+		end
+	end, caller_cx)
 end
 
-local counter = 0
+function netease.read_snapshot(): Snapshot?
+	local ok, value = pcall(tern.kv.get, netease.KV_NOW_PLAYING)
+	if not ok or type(value) ~= "table" then
+		return nil
+	end
+	return value :: Snapshot
+end
 
-function netease.send(name: string, arg: (string | number)?): string
-	counter += 1
-	local id = string.format("%d-%06d-%05d", os.time(), counter, math.random(0, 99999))
-	pcall(tern.fs.mkdir, DATA)
-	pcall(tern.fs.mkdir, CMD)
-	local text = name .. "\n" .. (if arg ~= nil then tostring(arg) else "") .. "\n"
-	tern.fs.write(CMD .. SEP .. id .. ".cmd", text)
-	netease.ensure(netease.read())
-	return id
+function netease.write_snapshot(snap: Snapshot)
+	pcall(tern.kv.set, netease.KV_NOW_PLAYING, snap)
+end
+
+function netease.read_pip_pref(): PipPref
+	local ok, value = pcall(tern.kv.get, netease.KV_PIP_PREF)
+	if not ok or type(value) ~= "table" then
+		return {}
+	end
+	local pref: PipPref = {}
+	if value.corner == "tl" or value.corner == "tr" or value.corner == "bl" or value.corner == "br" then
+		pref.corner = value.corner
+	end
+	if type(value.docked) == "boolean" then
+		pref.docked = value.docked
+	end
+	return pref
+end
+
+function netease.write_pip_pref(pref: PipPref)
+	pcall(tern.kv.set, netease.KV_PIP_PREF, pref)
+end
+
+function netease.track_key(title: string, artist: string): string
+	if title == "" then
+		return ""
+	end
+	return title .. "|" .. artist
 end
 
 function netease.clock(ms: number?): string
