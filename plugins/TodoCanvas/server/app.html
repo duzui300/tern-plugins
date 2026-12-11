@@ -1,0 +1,2323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TodoCanvas</title>
+<style>
+  :root {
+    --bg: #efe4ce;
+    --bar: #e7d9be;
+    --surface: #f4ebd8;
+    --surface-2: #e5d6b8;
+    --border: #c5b393;
+    --border-hi: #9a8462;
+    --text-0: #241d15;
+    --text-1: #524433;
+    --text-2: #7e6e58;
+    --brass: #966622;
+    --brass-soft: rgba(150, 102, 34, 0.13);
+    --danger: #9e3f35;
+    --ok: #3f6e52;
+    --serif: "Georgia", "Palatino Linotype", "Book Antiqua", "Songti SC", "Noto Serif SC", serif;
+    --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg);
+    color: var(--text-0);
+    font-family: var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Top Engraved Cartographic Instrument Bar */
+  .topbar {
+    position: fixed; top: 0; left: 0; right: 0; height: 46px; z-index: 30;
+    background: var(--bar);
+    border-bottom: 1px solid var(--border-hi);
+    box-shadow: inset 0 -2px 0 var(--surface), 0 2px 10px rgba(36, 29, 21, 0.08);
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+    padding: 0 14px; gap: 12px;
+  }
+  .tb-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .tb-center { display: flex; align-items: center; justify-content: center; }
+  .tb-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+
+  .brand {
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+  .brand-emblem {
+    width: 24px; height: 24px; object-fit: contain; flex-shrink: 0;
+    filter: drop-shadow(0 1px 2px rgba(36, 29, 21, 0.22));
+  }
+  .wordmark {
+    font-family: var(--serif);
+    font-size: 13.5px; font-weight: 700; letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-0); white-space: nowrap;
+  }
+
+  .source-btn {
+    display: inline-flex; align-items: center; gap: 7px;
+    max-width: 310px; height: 28px; padding: 0 10px;
+    border-radius: 7px; border: 1px solid var(--border);
+    background: var(--surface); color: var(--text-1);
+    font-size: 12px; font-family: var(--font); cursor: pointer;
+    transition: border-color 0.14s, color 0.14s, background 0.14s;
+  }
+  .source-btn:hover { border-color: var(--border-hi); color: var(--text-0); background: var(--surface-2); }
+  .source-label {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-family: var(--mono); font-size: 11.5px;
+  }
+  .sync-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    background: var(--ok); box-shadow: 0 0 0 2px rgba(88, 166, 125, 0.18);
+  }
+  .sync-dot.disconnected { background: var(--text-2); box-shadow: none; }
+
+  .seg {
+    display: inline-flex; align-items: center;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 7px; padding: 2px; height: 28px;
+  }
+  .seg-btn {
+    border: none; background: transparent; color: var(--text-2);
+    font-family: var(--font); font-size: 11.5px; font-weight: 500;
+    padding: 0 11px; height: 22px; border-radius: 5px; cursor: pointer;
+    transition: color 0.12s, background 0.12s;
+  }
+  .seg-btn:hover { color: var(--text-1); }
+  .seg-btn.active { background: var(--surface-2); color: var(--text-0); }
+
+  .search-box {
+    position: relative; display: inline-flex; align-items: center;
+  }
+  .search-input {
+    width: 176px; height: 28px; padding: 0 24px 0 10px;
+    border-radius: 7px; border: 1px solid var(--border);
+    background: var(--surface); color: var(--text-0);
+    font-size: 12px; font-family: var(--font); outline: none;
+    transition: width 0.18s ease, border-color 0.14s; user-select: text;
+  }
+  .search-input:focus { width: 224px; border-color: var(--border-hi); }
+  .search-input::placeholder { color: var(--text-2); }
+  .search-clear {
+    position: absolute; right: 6px; border: none; background: transparent;
+    color: var(--text-2); cursor: pointer; font-size: 13px; display: none;
+  }
+  .search-clear.visible { display: block; }
+
+  .tb-btn {
+    height: 28px; padding: 0 10px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--surface);
+    color: var(--text-1); font-size: 12px; font-family: var(--font);
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: all 0.12s;
+  }
+  .tb-btn:hover { border-color: var(--border-hi); color: var(--text-0); background: var(--surface-2); }
+  .tb-btn.active { color: var(--ok); border-color: rgba(88, 166, 125, 0.4); }
+  .tb-btn.primary { color: var(--text-0); background: var(--surface-2); border-color: var(--border-hi); }
+  .tb-btn.icon-only { width: 28px; padding: 0; justify-content: center; }
+
+  /* Canvas Stage */
+  canvas#stage {
+    position: fixed; top: 46px; left: 0; right: 0; bottom: 0;
+    width: 100%; height: calc(100% - 46px);
+    cursor: grab;
+  }
+  canvas#stage.dragging { cursor: grabbing; }
+  canvas#stage.pointer { cursor: pointer; }
+
+  /* Quiet Bottom-Left Telemetry */
+  .telemetry {
+    position: fixed; left: 16px; bottom: 14px; z-index: 15;
+    display: flex; align-items: center; gap: 10px;
+    font-family: var(--mono); font-size: 11px; color: var(--text-2);
+    pointer-events: none;
+  }
+  .telemetry-dot { opacity: 0.4; }
+
+  /* File Source Connector Popover */
+  .source-popover {
+    position: fixed; top: 54px; left: 16px; width: 420px; z-index: 50;
+    background: var(--surface); border: 1px solid var(--border-hi);
+    outline: 1px solid var(--border); outline-offset: -4px;
+    border-radius: 6px; padding: 15px;
+    box-shadow: 0 16px 42px rgba(36, 29, 21, 0.22);
+    display: none; flex-direction: column; gap: 12px;
+  }
+  .source-popover.open { display: flex; }
+  .source-popover.centered {
+    top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 460px; padding: 20px;
+  }
+  .sp-title { font-family: var(--serif); font-size: 14px; font-weight: 700; color: var(--text-0); letter-spacing: 0.02em; }
+  .sp-sub { font-size: 11.5px; color: var(--text-2); margin-top: 2px; line-height: 1.45; }
+  .sp-input-row { display: flex; gap: 6px; }
+  .sp-input {
+    flex: 1; height: 32px; padding: 0 10px; border-radius: 5px;
+    border: 1px solid var(--border-hi); background: #fbf6ea;
+    color: var(--text-0); font-family: var(--mono); font-size: 11.5px;
+    outline: none; user-select: text;
+  }
+  .sp-input:focus { border-color: var(--brass); }
+  .sp-err { font-size: 11px; color: var(--danger); display: none; }
+  .sp-err.show { display: block; }
+  .sp-list-label {
+    font-family: var(--mono); font-size: 10px; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--text-2);
+  }
+  .sp-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+  .sp-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 5px; border: 1px solid transparent;
+    background: rgba(36, 29, 21, 0.03); cursor: pointer; text-align: left;
+    transition: all 0.12s;
+  }
+  .sp-item:hover { background: var(--surface-2); border-color: var(--border); }
+  .sp-item.active { border-color: rgba(150, 102, 34, 0.5); background: var(--brass-soft); }
+  .sp-item-name { font-size: 12px; font-weight: 600; color: var(--text-0); }
+  .sp-item-dir { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sp-badge {
+    font-family: var(--mono); font-size: 10px; color: var(--text-2);
+    padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  /* New Group Popover */
+  .group-popover {
+    position: fixed; top: 54px; right: 16px; width: 340px; z-index: 52;
+    background: var(--surface); border: 1px solid var(--border-hi);
+    outline: 1px solid var(--border); outline-offset: -4px;
+    border-radius: 6px; padding: 15px;
+    box-shadow: 0 16px 42px rgba(36, 29, 21, 0.22);
+    display: none; flex-direction: column; gap: 10px;
+  }
+  .group-popover.open { display: flex; }
+  .gp-title { font-family: var(--serif); font-size: 14px; font-weight: 700; color: var(--text-0); }
+  .gp-sub { font-size: 11.5px; color: var(--text-2); margin-top: 2px; line-height: 1.45; }
+  .gp-sub code { font-family: var(--mono); font-size: 11px; color: var(--text-1); }
+
+  .add-group-pill {
+    font-size: 11px; padding: 3px 8px; border-radius: 5px;
+    border: 1px dashed var(--border-hi); background: transparent;
+    color: var(--brass); cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    transition: all 0.12s;
+  }
+  .add-group-pill:hover { background: var(--brass-soft); border-color: var(--brass); color: #6e4812; }
+
+  /* Engraved Parchment Inspector Card (Right Edge) */
+  .inspector {
+    position: fixed; right: 16px; top: 62px; width: 316px;
+    max-height: calc(100vh - 82px); overflow-y: auto; z-index: 25;
+    background: rgba(244, 235, 216, 0.96); border: 1px solid var(--border-hi);
+    outline: 1px solid var(--border); outline-offset: -4px;
+    border-radius: 6px; padding: 16px;
+    box-shadow: 0 16px 40px rgba(36, 29, 21, 0.18);
+    display: none; flex-direction: column; gap: 14px;
+  }
+  .inspector.open { display: flex; }
+  .insp-head { display: flex; align-items: flex-start; gap: 10px; }
+  .insp-emblem {
+    width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    border: 1px solid var(--border-hi); background: var(--bg);
+    overflow: hidden;
+  }
+  .insp-emblem img {
+    width: 26px; height: 26px; object-fit: contain; display: block;
+  }
+  .insp-head-main { flex: 1; min-width: 0; }
+  .insp-title-input {
+    width: 100%; background: transparent; border: 1px solid transparent;
+    border-radius: 6px; color: var(--text-0); font-family: var(--font);
+    font-size: 14px; font-weight: 600; line-height: 1.38;
+    padding: 2px 4px; resize: none; outline: none; user-select: text;
+  }
+  .insp-title-input:hover { border-color: var(--border); }
+  .insp-title-input:focus { border-color: var(--border-hi); background: var(--bg); }
+  .insp-submeta {
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-2);
+    padding: 0 4px; margin-top: 2px;
+  }
+  .insp-close {
+    border: none; background: transparent; color: var(--text-2);
+    cursor: pointer; font-size: 16px; line-height: 1; padding: 2px 5px; border-radius: 5px;
+  }
+  .insp-close:hover { color: var(--text-0); background: var(--surface-2); }
+
+  .insp-status-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.06em;
+    text-transform: uppercase; color: var(--brass);
+  }
+  .status-pill.done { color: var(--ok); }
+  .switch {
+    position: relative; width: 32px; height: 18px; border-radius: 999px;
+    background: var(--surface-2); border: 1px solid var(--border-hi);
+    cursor: pointer; transition: background 0.15s;
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 12px; height: 12px; border-radius: 50%; background: var(--text-1);
+    transition: transform 0.15s, background 0.15s;
+  }
+  .switch.on { background: rgba(88, 166, 125, 0.25); border-color: var(--ok); }
+  .switch.on::after { transform: translateX(14px); background: var(--ok); }
+
+  .insp-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+  .tag-chip {
+    font-size: 11px; padding: 2px 8px; border-radius: 5px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    color: var(--text-1); display: inline-flex; align-items: center; gap: 5px;
+  }
+  .tag-dot { width: 6px; height: 6px; border-radius: 50%; }
+
+  .insp-sec-label {
+    font-family: var(--mono); font-size: 10px; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--text-2); margin-bottom: 6px;
+  }
+  .neighbor-list { display: flex; flex-direction: column; gap: 3px; }
+  .neighbor-item {
+    display: flex; align-items: center; gap: 7px; padding: 5px 7px;
+    border-radius: 6px; border: none; background: transparent;
+    color: var(--text-1); font-size: 12px; font-family: var(--font);
+    cursor: pointer; text-align: left; transition: background 0.12s, color 0.12s;
+  }
+  .neighbor-item:hover { background: var(--surface-2); color: var(--text-0); }
+  .nb-arrow { color: var(--text-2); font-family: var(--mono); font-size: 11px; }
+  .nb-shared { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--text-2); }
+
+  .move-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .move-pill {
+    font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid var(--border); background: transparent;
+    color: var(--text-1); cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: all 0.12s;
+  }
+  .move-pill:hover { color: var(--text-0); background: var(--surface-2); border-color: var(--border-hi); }
+  .move-pill.current { color: var(--text-0); border-color: var(--brass); background: var(--brass-soft); }
+
+  .insp-footer {
+    display: flex; flex-direction: column; gap: 3px;
+    padding-top: 10px; border-top: 1px solid var(--border);
+  }
+  .foot-act {
+    display: flex; align-items: center; gap: 8px; padding: 5px 7px;
+    border-radius: 6px; border: none; background: transparent;
+    color: var(--text-1); font-size: 12px; font-family: var(--font);
+    cursor: pointer; text-align: left; transition: background 0.12s, color 0.12s;
+  }
+  .foot-act:hover { background: var(--surface-2); color: var(--text-0); }
+  .foot-act.brass { color: var(--brass); }
+  .foot-act.danger:hover { color: var(--danger); background: rgba(212, 106, 106, 0.1); }
+
+  /* Ergonomic Bottom-Center Quick-Capture Composer */
+  .capture-dock {
+    position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+    z-index: 40; display: flex; flex-direction: column; align-items: center;
+    width: min(560px, calc(100vw - 32px));
+    pointer-events: none;
+  }
+  .capture-pill {
+    pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 9px;
+    height: 38px; padding: 0 14px 0 10px; border-radius: 999px;
+    background: rgba(244, 235, 216, 0.94); backdrop-filter: blur(8px);
+    border: 1px solid var(--border-hi);
+    box-shadow: 0 10px 28px rgba(36, 29, 21, 0.18);
+    color: var(--text-1); font-size: 12.5px; font-family: var(--font);
+    cursor: pointer; transition: all 0.16s ease;
+  }
+  .capture-pill:hover {
+    color: var(--text-0); border-color: var(--brass);
+    background: rgba(248, 241, 226, 0.98);
+    transform: translateY(-1px);
+  }
+  .capture-pill-icon {
+    width: 22px; height: 22px; object-fit: contain; flex-shrink: 0;
+  }
+  .capture-kbd {
+    font-family: var(--mono); font-size: 10px; color: var(--text-2);
+    padding: 1px 5px; border-radius: 4px;
+    border: 1px solid var(--border); background: var(--bg);
+  }
+  .capture-dock.expanded .capture-pill { display: none; }
+
+  .capture-composer {
+    pointer-events: auto;
+    display: none; width: 100%;
+    background: rgba(246, 238, 222, 0.98); backdrop-filter: blur(12px);
+    border: 1px solid var(--brass);
+    outline: 1px solid var(--border); outline-offset: -4px;
+    border-radius: 8px; padding: 12px 13px 10px;
+    box-shadow: 0 18px 46px rgba(36, 29, 21, 0.24);
+    flex-direction: column; gap: 9px;
+  }
+  .capture-dock.expanded .capture-composer { display: flex; }
+
+  .cc-input-row {
+    display: flex; align-items: center; gap: 9px;
+  }
+  .cc-star-preview {
+    width: 26px; height: 26px; object-fit: contain; flex-shrink: 0;
+  }
+  .cc-input {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: var(--text-0); font-size: 13.5px; font-family: var(--font);
+    padding: 4px 2px; user-select: text;
+  }
+  .cc-input::placeholder { color: var(--text-2); }
+  .cc-submit {
+    height: 28px; padding: 0 11px; border-radius: 5px;
+    border: 1px solid var(--brass);
+    background: var(--brass-soft); color: var(--brass);
+    font-size: 11.5px; font-weight: 600; font-family: var(--font);
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: all 0.12s; flex-shrink: 0;
+  }
+  .cc-submit:hover { background: rgba(150, 102, 34, 0.24); color: #5c3c0e; }
+
+  .cc-lanes {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+    padding-top: 7px; border-top: 1px solid var(--border);
+  }
+  .cc-lane-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 24px; padding: 0 8px; border-radius: 5px;
+    border: 1px solid var(--border); background: rgba(36, 29, 21, 0.03);
+    color: var(--text-1); font-size: 11px; font-family: var(--font);
+    cursor: pointer; transition: all 0.12s;
+  }
+  .cc-lane-pill:hover { color: var(--text-0); background: var(--surface-2); border-color: var(--border-hi); }
+  .cc-lane-pill.selected {
+    color: var(--text-0); background: var(--brass-soft);
+    border-color: var(--brass); font-weight: 600;
+  }
+  .cc-lane-auto {
+    font-family: var(--mono); font-size: 9px; opacity: 0.8;
+    color: var(--brass); margin-left: 2px;
+  }
+  .cc-foot {
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 10px; color: var(--text-2);
+  }
+  .cc-pin-tag {
+    display: none; align-items: center; gap: 5px;
+    color: var(--brass); cursor: pointer;
+  }
+  .cc-pin-tag.visible { display: inline-flex; }
+
+  /* Engraved Parchment Hover Tooltip */
+  .tooltip {
+    position: fixed; pointer-events: none; z-index: 35; display: none;
+    max-width: 280px; padding: 7px 10px; border-radius: 6px;
+    background: rgba(246, 238, 222, 0.97); border: 1px solid var(--border-hi);
+    box-shadow: 0 8px 24px rgba(36, 29, 21, 0.2);
+    font-size: 12px; line-height: 1.4; color: var(--text-0);
+  }
+  .tooltip.visible { display: block; }
+  .tt-meta {
+    font-family: var(--mono); font-size: 10px; color: var(--text-2);
+    margin-top: 3px; display: flex; gap: 8px;
+  }
+
+  /* Sepia Ink Undoable Toast */
+  .toast {
+    position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%) translateY(14px);
+    padding: 7px 12px; border-radius: 6px; z-index: 60;
+    background: #2c241b; border: 1px solid #6b573d;
+    color: #f4ebd8; font-size: 12px; opacity: 0; pointer-events: none;
+    display: inline-flex; align-items: center; gap: 10px;
+    box-shadow: 0 10px 28px rgba(36, 29, 21, 0.32);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
+  .toast-undo {
+    border: 1px solid #a6752d; background: rgba(166, 117, 45, 0.2);
+    color: #f0d096; font-family: var(--mono); font-size: 11px;
+    padding: 2px 8px; border-radius: 4px; cursor: pointer;
+  }
+  .toast-undo:hover { background: rgba(166, 117, 45, 0.36); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="tb-left">
+    <span class="brand">
+      <img class="brand-emblem" src="/assets/emblem-logo.png?v=6" alt="" />
+      <span class="wordmark">TodoCanvas</span>
+    </span>
+    <button class="source-btn" id="source-btn" title="Connect or switch Markdown file (O)">
+      <span class="sync-dot disconnected" id="sync-dot"></span>
+      <span class="source-label" id="source-label">Connect TODO.md...</span>
+      <span style="opacity:0.55;font-size:10px">▾</span>
+    </button>
+  </div>
+  <div class="tb-center">
+    <div class="seg" id="mode-bar">
+      <button class="seg-btn active" data-mode="atlas">Atlas</button>
+      <button class="seg-btn" data-mode="semantic">Semantic</button>
+      <button class="seg-btn" data-mode="focus">Focus</button>
+    </div>
+  </div>
+  <div class="tb-right">
+    <div class="search-box">
+      <input class="search-input" id="search-input" type="text" placeholder="[/] Search..." />
+      <button class="search-clear" id="search-clear">×</button>
+    </div>
+    <button class="tb-btn" id="btn-done" title="Toggle Done ring (D)">Done</button>
+    <button class="tb-btn" id="btn-group" title="Create new group (G)">+ Group</button>
+    <button class="tb-btn primary" id="btn-add" title="Add new star (N)">+ New</button>
+    <button class="tb-btn icon-only" id="btn-fit" title="Fit atlas (F)">⌖</button>
+  </div>
+</header>
+
+<canvas id="stage"></canvas>
+
+<div class="telemetry" id="telemetry">
+  <span id="tel-counts">0 open · 0 done</span>
+  <span class="telemetry-dot">|</span>
+  <span id="tel-links">0 filaments</span>
+  <span class="telemetry-dot">|</span>
+  <span id="tel-zoom">100%</span>
+</div>
+
+<!-- File Source Picker Popover -->
+<div class="source-popover" id="source-popover">
+  <div>
+    <div class="sp-title">Connect Markdown TODO Source</div>
+    <div class="sp-sub">Select a detected board or enter any local .md path. Changes sync live in both directions.</div>
+  </div>
+  <div class="sp-input-row">
+    <input class="sp-input" id="sp-input" type="text" placeholder="/path/to/TODO.md" />
+    <button class="tb-btn primary" id="sp-connect">Connect</button>
+  </div>
+  <div class="sp-err" id="sp-err"></div>
+  <div class="sp-list-label">Detected &amp; Recent Boards</div>
+  <div class="sp-list" id="sp-list"></div>
+</div>
+
+<!-- New Group / Sector Popover -->
+<div class="group-popover" id="group-popover">
+  <div>
+    <div class="gp-title" id="gp-title">New Group / Sector</div>
+    <div class="gp-sub" id="gp-sub">Adds a new <code>## Heading</code> section to your TODO.md and creates a live astrolabe sector.</div>
+  </div>
+  <div class="sp-input-row">
+    <input class="sp-input" id="gp-input" type="text" placeholder="e.g. Side Projects, Reading List..." autocomplete="off" />
+    <button class="tb-btn primary" id="gp-create">Create</button>
+  </div>
+  <div class="sp-err" id="gp-err"></div>
+</div>
+
+<!-- Quiet Right-Edge Star Inspector -->
+<aside class="inspector" id="inspector">
+  <div class="insp-head">
+    <div class="insp-emblem" id="insp-emblem"><img id="insp-emblem-img" src="/assets/star-active.png?v=6" alt="" /></div>
+    <div class="insp-head-main">
+      <textarea class="insp-title-input" id="insp-title" rows="2"></textarea>
+      <div class="insp-submeta" id="insp-submeta"></div>
+    </div>
+    <button class="insp-close" id="insp-close">×</button>
+  </div>
+
+  <div class="insp-status-row">
+    <span class="status-pill" id="insp-status-pill">● IN PROGRESS</span>
+    <div class="switch" id="insp-switch" role="switch" aria-checked="false"></div>
+  </div>
+
+  <div class="insp-tags" id="insp-tags"></div>
+
+  <div id="insp-neighbors-wrap">
+    <div class="insp-sec-label">Linked Semantic Neighbors</div>
+    <div class="neighbor-list" id="insp-neighbors"></div>
+  </div>
+
+  <div>
+    <div class="insp-sec-label">Sector / Orbit</div>
+    <div class="move-pills" id="insp-moves"></div>
+  </div>
+
+  <div class="insp-footer">
+    <button class="foot-act brass" id="insp-promote">↑ Promote to Now Core</button>
+    <button class="foot-act" id="insp-unpin">◌ Release Pinned Position</button>
+    <button class="foot-act danger" id="insp-delete">× Remove Star</button>
+  </div>
+</aside>
+
+<!-- Ergonomic Bottom-Center Quick-Capture Dock & Composer -->
+<div class="capture-dock" id="capture-dock">
+  <button class="capture-pill" id="capture-pill" title="Capture a new star (N)">
+    <img class="capture-pill-icon" id="capture-pill-icon" src="/assets/star-focus.png?v=6" alt="" />
+    <span id="capture-pill-label">Add a star...</span>
+    <span class="capture-kbd">N</span>
+  </button>
+
+  <div class="capture-composer" id="capture-composer">
+    <div class="cc-input-row">
+      <img class="cc-star-preview" id="cc-star-preview" src="/assets/star-focus.png?v=6" alt="" />
+      <input class="cc-input" id="qa-input" type="text" placeholder="Capture task or idea..." autocomplete="off" />
+      <button class="cc-submit" id="qa-save" title="Create star (Enter)">Create ↵</button>
+    </div>
+    <div class="cc-lanes" id="cc-lanes"></div>
+    <div class="cc-foot">
+      <span>Tab cycle lane · Enter save · Shift+Enter add another · Esc close</span>
+      <span class="cc-pin-tag" id="cc-pin-tag" title="Click to clear pinned coordinates">◎ Pinned here ×</span>
+    </div>
+  </div>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+<div class="toast" id="toast">
+  <span id="toast-msg"></span>
+  <button class="toast-undo" id="toast-undo" style="display:none">Undo</button>
+</div>
+
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  let activeFile = params.get("file") || "";
+  const TOKEN = params.get("token") || "";
+
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d");
+
+  // Preload bespoke Nano Banana UI micro-assets
+  function loadSprite(url) {
+    const img = new Image();
+    img.ready = false;
+    img.onload = () => { img.ready = true; };
+    img.src = url;
+    return img;
+  }
+  const ASSET_VER = "6";
+  const SPRITES = {
+    bg: loadSprite(`/assets/bg-astrolabe.jpg?v=${ASSET_VER}`),
+    focus: loadSprite(`/assets/star-focus.png?v=${ASSET_VER}`),
+    active: loadSprite(`/assets/star-active.png?v=${ASSET_VER}`),
+    icebox: loadSprite(`/assets/star-icebox.png?v=${ASSET_VER}`),
+    compassRing: loadSprite(`/assets/compass-ring.png?v=${ASSET_VER}`),
+    emblem: loadSprite(`/assets/emblem-logo.png?v=${ASSET_VER}`),
+  };
+  function spriteUrlForRole(role) {
+    if (role === "focus") return `/assets/star-focus.png?v=${ASSET_VER}`;
+    if (role === "active") return `/assets/star-active.png?v=${ASSET_VER}`;
+    return `/assets/star-icebox.png?v=${ASSET_VER}`;
+  }
+
+  // Birth ripple animations for newly created stars
+  const birthRipples = [];
+  function spawnBirthRipple(x, y, color) {
+    birthRipples.push({ x, y, color: color || "#d4a259", start: performance.now(), dur: 900 });
+  }
+
+  // Geometry constants (Astrolabe proportions matching art direction)
+  const CORE_R = 122;
+  const SECTOR_R_IN = 158;
+  const SECTOR_R_OUT = 392;
+  const OUTER_RING_R = 428;
+  const ICEBOX_R = 548;
+  const DONE_R = 678;
+
+  // App state
+  let graph = null;
+  let eventSource = null;
+  let mode = "atlas"; // atlas | semantic | focus
+  let showDone = false;
+  let searchQuery = "";
+  let selectedId = null;
+  let hoveredId = null;
+  let dragNode = null;
+  let dragMoved = false;
+  let dragStartScreen = { x: 0, y: 0 };
+  let dropTargetLaneId = null;
+  let isPanning = false;
+  let panStart = { x: 0, y: 0, camX: 0, camY: 0 };
+  let pointerWorld = { x: 0, y: 0 };
+  let pointerScreen = { x: 0, y: 0 };
+
+  let simNodes = [];
+  let simById = new Map();
+  let simEdges = [];
+  let adjMap = new Map();
+  let sectorGeom = new Map(); // laneId -> { startAngle, endAngle, midAngle, cx, cy, ...lane }
+  let conceptAnchors = new Map();
+  let simEnergy = 1.0;
+
+  const cam = { x: 0, y: 0, scale: 0.72, tx: 0, ty: 0, tScale: 0.72, animating: false };
+  let W = innerWidth, H = innerHeight - 46, DPR = Math.min(devicePixelRatio || 1, 2);
+
+  function resize() {
+    W = innerWidth;
+    H = Math.max(200, innerHeight - 46);
+    DPR = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+  }
+  addEventListener("resize", resize);
+  resize();
+
+  function worldToScreen(wx, wy) {
+    return {
+      x: (wx - cam.x) * cam.scale + W / 2,
+      y: (wy - cam.y) * cam.scale + H / 2,
+    };
+  }
+  function screenToWorld(sx, sy) {
+    return {
+      x: (sx - W / 2) / cam.scale + cam.x,
+      y: (sy - H / 2) / cam.scale + cam.y,
+    };
+  }
+
+  function hashUnit(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return ((h >>> 0) % 10000) / 10000;
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function truncateLabel(text, maxChars) {
+    return text.length <= maxChars ? text : text.slice(0, maxChars - 1) + "…";
+  }
+
+  // Toast with optional Undo
+  const toastEl = document.getElementById("toast");
+  const toastMsg = document.getElementById("toast-msg");
+  const toastUndo = document.getElementById("toast-undo");
+  function showToast(msg, allowUndo = false) {
+    toastMsg.textContent = msg;
+    toastUndo.style.display = allowUndo ? "inline-block" : "none";
+    toastEl.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toastEl.classList.remove("show"), allowUndo ? 4500 : 2200);
+  }
+
+  toastUndo.onclick = async () => {
+    toastEl.classList.remove("show");
+    await performUndo();
+  };
+
+  async function performUndo() {
+    if (!activeFile) return;
+    try {
+      const res = await fetch("/api/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TodoCanvas-Token": TOKEN },
+        body: JSON.stringify({ file: activeFile }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.nodes) mergeGraph(data, false);
+        showToast("Undone");
+      }
+    } catch {}
+  }
+
+  function computeGeometry() {
+    sectorGeom.clear();
+    conceptAnchors.clear();
+    if (!graph) return;
+
+    const activeLanes = graph.lanes.filter((l) => l.role === "active");
+    const n = Math.max(1, activeLanes.length);
+    const gap = Math.min(0.20, 0.9 / n); // crisp architectural breathing gap between wedges
+    const span = (Math.PI * 2 - gap * n) / n;
+    // Start top-left (-3*PI/4 - span/2) so 4 sectors sit symmetrically in the 4 quadrants
+    const baseStart = -Math.PI + gap / 2;
+
+    activeLanes.forEach((l, i) => {
+      const startAngle = baseStart + i * (span + gap);
+      const endAngle = startAngle + span;
+      const midAngle = (startAngle + endAngle) / 2;
+      const midR = (SECTOR_R_IN + SECTOR_R_OUT) / 2;
+      sectorGeom.set(l.id, {
+        ...l,
+        startAngle,
+        endAngle,
+        midAngle,
+        cx: Math.cos(midAngle) * midR,
+        cy: Math.sin(midAngle) * midR,
+      });
+    });
+
+    const concepts = graph.concepts || [];
+    const cCount = Math.max(1, concepts.length);
+    concepts.forEach((c, i) => {
+      const angle = -Math.PI / 2 + (i / cCount) * Math.PI * 2;
+      const dist = 330;
+      conceptAnchors.set(c.id, {
+        ...c,
+        angle,
+        x: Math.cos(angle) * dist,
+        y: Math.sin(angle) * dist,
+      });
+    });
+  }
+
+  function mergeGraph(nextGraph, isFirstLoad = false) {
+    graph = nextGraph;
+    activeFile = graph.filePath || activeFile;
+    computeGeometry();
+
+    adjMap.clear();
+    for (const n of graph.nodes) adjMap.set(n.id, []);
+    for (const e of graph.edges) {
+      if (adjMap.has(e.source)) adjMap.get(e.source).push({ id: e.target, weight: e.weight, shared: e.shared });
+      if (adjMap.has(e.target)) adjMap.get(e.target).push({ id: e.source, weight: e.weight, shared: e.shared });
+    }
+
+    const prevMap = simById;
+    const nextNodes = [];
+    const nextMap = new Map();
+
+    // Place nodes cleanly inside their geometric sectors on first load
+    const laneIndices = new Map();
+    for (const n of graph.nodes) {
+      const prev = prevMap.get(n.id);
+      const idx = laneIndices.get(n.laneId) || 0;
+      laneIndices.set(n.laneId, idx + 1);
+      const laneTotal = (graph.lanes.find((l) => l.id === n.laneId)?.count) || 1;
+
+      let x, y, vx = 0, vy = 0;
+      if (n.pinned) {
+        x = n.pinned.x; y = n.pinned.y;
+      } else if (prev) {
+        x = prev.x; y = prev.y; vx = prev.vx * 0.4; vy = prev.vy * 0.4;
+      } else if (n.role === "focus") {
+        const a = -Math.PI / 2 + (idx / Math.max(1, laneTotal)) * Math.PI * 2 + 0.35;
+        const r = laneTotal === 1 ? 0 : 58;
+        x = Math.cos(a) * r; y = Math.sin(a) * r;
+      } else if (n.role === "active") {
+        const sec = sectorGeom.get(n.laneId);
+        if (sec) {
+          const padA = 0.14;
+          const tA = laneTotal <= 1 ? 0.5 : (idx + 0.5) / laneTotal;
+          const a = sec.startAngle + padA + tA * Math.max(0.1, (sec.endAngle - sec.startAngle) - padA * 2);
+          const r = SECTOR_R_IN + 42 + ((idx % 3) / 2.2) * (SECTOR_R_OUT - SECTOR_R_IN - 95);
+          x = Math.cos(a) * r; y = Math.sin(a) * r;
+        } else {
+          x = 0; y = 0;
+        }
+      } else if (n.role === "icebox") {
+        const a = -Math.PI / 2 + (idx / Math.max(1, laneTotal)) * Math.PI * 2;
+        const r = ICEBOX_R + (hashUnit(n.id) - 0.5) * 34;
+        x = Math.cos(a) * r; y = Math.sin(a) * r;
+      } else {
+        const a = -Math.PI / 2 + (idx / Math.max(1, laneTotal)) * Math.PI * 2;
+        const r = DONE_R + (hashUnit(n.id) - 0.5) * 24;
+        x = Math.cos(a) * r; y = Math.sin(a) * r;
+      }
+
+      const baseR =
+        n.role === "focus" ? 11.5 :
+        n.role === "active" ? 7.5 + Math.min(n.degree, 4) * 0.95 :
+        n.role === "done" ? 5.2 :
+        5.4 + Math.min(n.degree, 4) * 0.55;
+
+      const nodeObj = { ...n, x, y, vx, vy, r: baseR };
+      nextNodes.push(nodeObj);
+      nextMap.set(n.id, nodeObj);
+    }
+
+    simNodes = nextNodes;
+    simById = nextMap;
+    simEdges = graph.edges
+      .map((e) => ({ ...e, a: simById.get(e.source), b: simById.get(e.target) }))
+      .filter((e) => e.a && e.b);
+
+    simEnergy = Math.max(simEnergy, isFirstLoad ? 0.95 : 0.42);
+    updateTopbar();
+
+    if (selectedId) {
+      if (simById.has(selectedId)) renderInspector();
+      else closeInspector();
+    }
+    if (isFirstLoad) {
+      for (let i = 0; i < 75; i++) stepPhysics(1.0);
+      fitCamera(false);
+    }
+  }
+
+  function isNodeVisible(n) {
+    if (!showDone && n.role === "done") return false;
+    return true;
+  }
+
+  function getFocusSet() {
+    const set = new Set();
+    for (const n of simNodes) {
+      if (n.role === "focus") {
+        set.add(n.id);
+        for (const nb of (adjMap.get(n.id) || [])) set.add(nb.id);
+      }
+    }
+    return set;
+  }
+
+  function normalizeAngle(a) {
+    while (a <= -Math.PI) a += Math.PI * 2;
+    while (a > Math.PI) a -= Math.PI * 2;
+    return a;
+  }
+
+  function angleDiff(a, b) {
+    return normalizeAngle(a - b);
+  }
+
+  function stepPhysics(dt) {
+    if (simEnergy < 0.004 && !dragNode) return;
+    const vis = simNodes.filter(isNodeVisible);
+    const nCount = vis.length;
+
+    // 1. Repulsion & collision avoidance
+    for (let i = 0; i < nCount; i++) {
+      const a = vis[i];
+      for (let j = i + 1; j < nCount; j++) {
+        const b = vis[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 1) { dx = 1; dy = 0; d2 = 1; }
+        const d = Math.sqrt(d2);
+        const minDist = a.r + b.r + (a.role === "focus" || b.role === "focus" ? 44 : a.role === "active" && b.role === "active" ? 34 : 22);
+        const repulse = (a.role === "icebox" && b.role === "icebox" ? 650 : 1200) / d2;
+        const push = d < minDist ? (minDist - d) * 0.26 : 0;
+        const f = Math.min(repulse + push, 12) * dt;
+        const fx = (dx / d) * f;
+        const fy = (dy / d) * f;
+        if (!a.pinned && a !== dragNode) { a.vx -= fx; a.vy -= fy; }
+        if (!b.pinned && b !== dragNode) { b.vx += fx; b.vy += fy; }
+      }
+    }
+
+    // 2. Semantic edge springs
+    const springStrength = mode === "semantic" ? 0.012 : 0.0042;
+    for (const e of simEdges) {
+      const a = e.a, b = e.b;
+      if (!isNodeVisible(a) || !isNodeVisible(b)) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const ideal = e.crossLane ? 190 : 88;
+      const force = (d - ideal) * springStrength * Math.min(e.weight, 3.5) * 0.42 * dt;
+      const fx = (dx / d) * force;
+      const fy = (dy / d) * force;
+      if (!a.pinned && a !== dragNode) { a.vx += fx; a.vy += fy; }
+      if (!b.pinned && b !== dragNode) { b.vx -= fx; b.vy -= fy; }
+    }
+
+    // 3. Precision Astrolabe containment forces
+    for (const n of vis) {
+      if (n.pinned || n === dragNode) continue;
+
+      if (mode === "semantic") {
+        const ca = n.primaryConcept ? conceptAnchors.get(n.primaryConcept) : null;
+        if (ca) {
+          n.vx += (ca.x - n.x) * 0.025 * dt;
+          n.vy += (ca.y - n.y) * 0.025 * dt;
+        } else {
+          const d = Math.hypot(n.x, n.y) || 1;
+          n.vx += ((n.x / d) * 510 - n.x) * 0.016 * dt;
+          n.vy += ((n.y / d) * 510 - n.y) * 0.016 * dt;
+        }
+      } else {
+        // Atlas & Focus: keep nodes cleanly inside their architectural geometry
+        if (n.role === "focus") {
+          const d = Math.hypot(n.x, n.y) || 1;
+          const targetR = 54;
+          n.vx += ((n.x / d) * targetR - n.x) * 0.05 * dt;
+          n.vy += ((n.y / d) * targetR - n.y) * 0.05 * dt;
+        } else if (n.role === "active") {
+          const sec = sectorGeom.get(n.laneId);
+          if (sec) {
+            // Pull gently toward sector center, and enforce soft radial + angular walls
+            n.vx += (sec.cx - n.x) * 0.014 * dt;
+            n.vy += (sec.cy - n.y) * 0.014 * dt;
+            const d = Math.hypot(n.x, n.y) || 1;
+            const minR = SECTOR_R_IN + 26;
+            const maxR = SECTOR_R_OUT - 38;
+            if (d < minR) {
+              n.vx += (n.x / d) * (minR - d) * 0.14 * dt;
+              n.vy += (n.y / d) * (minR - d) * 0.14 * dt;
+            } else if (d > maxR) {
+              n.vx -= (n.x / d) * (d - maxR) * 0.14 * dt;
+              n.vy -= (n.y / d) * (d - maxR) * 0.14 * dt;
+            }
+            const curA = Math.atan2(n.y, n.x);
+            const halfSpan = (sec.endAngle - sec.startAngle) / 2 - 0.12;
+            const diff = angleDiff(curA, sec.midAngle);
+            if (Math.abs(diff) > halfSpan) {
+              const clampedA = sec.midAngle + Math.sign(diff) * halfSpan;
+              const tx = Math.cos(clampedA) * d;
+              const ty = Math.sin(clampedA) * d;
+              n.vx += (tx - n.x) * 0.16 * dt;
+              n.vy += (ty - n.y) * 0.16 * dt;
+            }
+          }
+        } else if (n.role === "icebox") {
+          const d = Math.hypot(n.x, n.y) || 1;
+          n.vx += ((n.x / d) * ICEBOX_R - n.x) * 0.045 * dt;
+          n.vy += ((n.y / d) * ICEBOX_R - n.y) * 0.045 * dt;
+        } else if (n.role === "done") {
+          const d = Math.hypot(n.x, n.y) || 1;
+          n.vx += ((n.x / d) * DONE_R - n.x) * 0.045 * dt;
+          n.vy += ((n.y / d) * DONE_R - n.y) * 0.045 * dt;
+        }
+      }
+
+      n.vx *= 0.82;
+      n.vy *= 0.82;
+      const spd = Math.hypot(n.vx, n.vy);
+      if (spd > 20) { n.vx = (n.vx / spd) * 20; n.vy = (n.vy / spd) * 20; }
+      n.x += n.vx * dt;
+      n.y += n.vy * dt;
+    }
+
+    simEnergy *= 0.99;
+  }
+
+  function detectZoneLane(wx, wy) {
+    if (!graph) return null;
+    const dist = Math.hypot(wx, wy);
+    const focusLane = graph.lanes.find((l) => l.role === "focus");
+    if (dist <= (CORE_R + SECTOR_R_IN) / 2 && focusLane) return focusLane;
+
+    if (dist <= (SECTOR_R_OUT + ICEBOX_R) / 2 && sectorGeom.size > 0) {
+      const a = Math.atan2(wy, wx);
+      let bestSec = null;
+      let bestDiff = Infinity;
+      for (const sec of sectorGeom.values()) {
+        const diff = Math.abs(angleDiff(a, sec.midAngle));
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestSec = sec;
+        }
+      }
+      if (bestSec) return bestSec;
+    }
+
+    const doneLane = graph.lanes.find((l) => l.role === "done");
+    if (showDone && dist > (ICEBOX_R + DONE_R) / 2 && doneLane) return doneLane;
+
+    const iceboxLane = graph.lanes.find((l) => l.role === "icebox");
+    return iceboxLane || graph.lanes[0] || null;
+  }
+
+  function drawStarburst(x, y, r, color, alpha) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const rad = i % 2 === 0 ? r : r * 0.34;
+      const a = (i * Math.PI) / 4;
+      const px = x + Math.cos(a) * rad;
+      const py = y + Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawAnnularWedge(rIn, rOut, a0, a1, fill, stroke, strokeW = 1) {
+    ctx.beginPath();
+    ctx.arc(0, 0, rOut, a0, a1, false);
+    ctx.arc(0, 0, rIn, a1, a0, true);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = strokeW;
+    ctx.stroke();
+  }
+
+  function render() {
+    requestAnimationFrame(render);
+    stepPhysics(1.0);
+
+    if (cam.animating) {
+      cam.x += (cam.tx - cam.x) * 0.14;
+      cam.y += (cam.ty - cam.y) * 0.14;
+      cam.scale += (cam.tScale - cam.scale) * 0.14;
+      if (
+        Math.abs(cam.tx - cam.x) < 0.35 &&
+        Math.abs(cam.ty - cam.y) < 0.35 &&
+        Math.abs(cam.tScale - cam.scale) < 0.002
+      ) {
+        cam.x = cam.tx; cam.y = cam.ty; cam.scale = cam.tScale;
+        cam.animating = false;
+      }
+    }
+
+    document.getElementById("tel-zoom").textContent = Math.round(cam.scale * 100) + "%";
+
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = "#efe4ce";
+    ctx.fillRect(0, 0, W, H);
+
+    // 19th-Century French Copperplate Uranographic Parchment Background
+    if (SPRITES.bg.ready && SPRITES.bg.naturalWidth > 0) {
+      const bg = SPRITES.bg;
+      const scaleCover = Math.max(W / bg.naturalWidth, H / bg.naturalHeight) * 1.03;
+      const dw = bg.naturalWidth * scaleCover;
+      const dh = bg.naturalHeight * scaleCover;
+      const maxShiftX = (dw - W) * 0.45;
+      const maxShiftY = (dh - H) * 0.45;
+      const px = Math.max(-maxShiftX, Math.min(maxShiftX, -cam.x * 0.02));
+      const py = Math.max(-maxShiftY, Math.min(maxShiftY, -cam.y * 0.02));
+      ctx.save();
+      ctx.globalAlpha = 0.94;
+      ctx.drawImage(bg, (W - dw) / 2 + px, (H - dh) / 2 + py, dw, dh);
+      const vig = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.25, W / 2, H / 2, Math.max(W, H) * 0.78);
+      vig.addColorStop(0, "rgba(244, 235, 216, 0.06)");
+      vig.addColorStop(1, "rgba(74, 57, 36, 0.14)");
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.translate(W / 2, H / 2);
+    ctx.scale(cam.scale, cam.scale);
+    ctx.translate(-cam.x, -cam.y);
+
+    // 1. Engraved Copperplate Celestial Coordinate System
+    if (mode === "semantic") {
+      for (const r of [200, 340, 500]) {
+        ctx.strokeStyle = "rgba(54, 42, 28, 0.14)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      for (const ca of conceptAnchors.values()) {
+        const grad = ctx.createRadialGradient(ca.x, ca.y, 12, ca.x, ca.y, 145);
+        grad.addColorStop(0, ca.color + "22");
+        grad.addColorStop(1, ca.color + "00");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(ca.x, ca.y, 145, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = ca.color + "55";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(ca.x, ca.y, 108, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.font = '600 11.5px Georgia, "Songti SC", serif';
+        ctx.fillStyle = ca.color;
+        ctx.textAlign = "center";
+        ctx.fillText(`${ca.label.toUpperCase()} · ${ca.count}`, ca.x, ca.y - 118);
+      }
+    } else {
+      // Hairline sepia meridian axes (every 30 deg)
+      ctx.strokeStyle = "rgba(54, 42, 28, 0.11)";
+      ctx.lineWidth = 1;
+      for (let deg = 0; deg < 360; deg += 30) {
+        const rad = ((deg - 90) * Math.PI) / 180;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(rad) * (CORE_R + 10), Math.sin(rad) * (CORE_R + 10));
+        ctx.lineTo(Math.cos(rad) * ICEBOX_R, Math.sin(rad) * ICEBOX_R);
+        ctx.stroke();
+      }
+
+      // Concentric engraved astrolabe rings
+      const iceboxLane = graph && graph.lanes.find((l) => l.role === "icebox");
+      const doneLane = graph && graph.lanes.find((l) => l.role === "done");
+      const isIceboxDrop = dragNode && dragMoved && iceboxLane && dropTargetLaneId === iceboxLane.id && dragNode.laneId !== iceboxLane.id;
+      const isDoneDrop = dragNode && dragMoved && doneLane && dropTargetLaneId === doneLane.id && dragNode.laneId !== doneLane.id;
+
+      const rings = [SECTOR_R_IN, (SECTOR_R_IN + SECTOR_R_OUT) / 2, OUTER_RING_R, ICEBOX_R];
+      if (showDone) rings.push(DONE_R);
+      for (const r of rings) {
+        let stroke = r === OUTER_RING_R ? "rgba(48, 37, 24, 0.36)" : "rgba(54, 42, 28, 0.16)";
+        let lw = r === OUTER_RING_R ? 1.2 : 1;
+        if (r === ICEBOX_R && isIceboxDrop) { stroke = "rgba(110, 101, 89, 0.85)"; lw = 2.4; }
+        if (r === DONE_R && isDoneDrop) { stroke = "rgba(70, 110, 86, 0.85)"; lw = 2.4; }
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = lw;
+        ctx.setLineDash(r === ICEBOX_R || r === DONE_R ? [4, 5] : []);
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      // Double-ruled inner engraving line inside OUTER_RING_R
+      ctx.strokeStyle = "rgba(48, 37, 24, 0.22)";
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, OUTER_RING_R - 5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Copperplate degree ticks & italic serif degree labels on OUTER_RING_R
+      for (let deg = 0; deg < 360; deg += 5) {
+        const rad = ((deg - 90) * Math.PI) / 180;
+        const isMajor = deg % 30 === 0;
+        const tickLen = isMajor ? 9 : 4;
+        ctx.strokeStyle = isMajor ? "rgba(44, 34, 22, 0.48)" : "rgba(54, 42, 28, 0.22)";
+        ctx.lineWidth = isMajor ? 1.1 : 0.8;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(rad) * (OUTER_RING_R - tickLen), Math.sin(rad) * (OUTER_RING_R - tickLen));
+        ctx.lineTo(Math.cos(rad) * OUTER_RING_R, Math.sin(rad) * OUTER_RING_R);
+        ctx.stroke();
+
+        if (isMajor) {
+          ctx.font = "italic 500 11px Georgia, serif";
+          ctx.fillStyle = "rgba(58, 46, 32, 0.65)";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(`${deg}°`, Math.cos(rad) * (OUTER_RING_R + 18), Math.sin(rad) * (OUTER_RING_R + 18));
+        }
+      }
+
+      // Hand-Tinted Mineral Watercolor Sector Wedges for Active Domains
+      for (const sec of sectorGeom.values()) {
+        const isDrop = dragNode && dragMoved && dropTargetLaneId === sec.id && dragNode.laneId !== sec.id;
+        drawAnnularWedge(
+          SECTOR_R_IN,
+          SECTOR_R_OUT,
+          sec.startAngle,
+          sec.endAngle,
+          sec.color + (isDrop ? "34" : "16"),
+          sec.color + (isDrop ? "e0" : "66"),
+          isDrop ? 2.2 : 1.1
+        );
+
+        // Classical engraved serif sector header near outer rim
+        const labelR = SECTOR_R_OUT - 22;
+        const lx = Math.cos(sec.midAngle) * labelR;
+        const ly = Math.sin(sec.midAngle) * labelR;
+        ctx.font = '700 11.5px Georgia, "Songti SC", serif';
+        ctx.fillStyle = sec.color;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`${sec.title.toUpperCase()}`, lx, ly);
+
+        if (sec.count === 0) {
+          ctx.font = "italic 400 11px Georgia, serif";
+          ctx.fillStyle = "rgba(82, 68, 51, 0.62)";
+          ctx.fillText("Drop stars or double-click", sec.cx, sec.cy);
+        }
+      }
+
+      // Central Gilded Engraved Compass Core (NOW)
+      const overWip = graph && graph.stats && graph.stats.overWip;
+      const coreCol = overWip ? "#9e3f35" : "#966622";
+      const focusLane = graph && graph.lanes.find((l) => l.role === "focus");
+      const isCoreDrop = dragNode && dragMoved && focusLane && dropTargetLaneId === focusLane.id && dragNode.laneId !== focusLane.id;
+
+      const coreGrad = ctx.createRadialGradient(0, 0, 8, 0, 0, CORE_R);
+      coreGrad.addColorStop(0, coreCol + "20");
+      coreGrad.addColorStop(0.75, coreCol + "0b");
+      coreGrad.addColorStop(1, coreCol + "00");
+      ctx.fillStyle = coreGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, CORE_R, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Bespoke 19th-Century Copperplate Engraved Brass Compass Ring around NOW core
+      if (SPRITES.compassRing.ready) {
+        const dialSize = CORE_R * 2.34;
+        ctx.save();
+        ctx.globalAlpha = isCoreDrop ? 1.0 : 0.94;
+        ctx.drawImage(SPRITES.compassRing, -dialSize / 2, -dialSize / 2, dialSize, dialSize);
+        if (overWip || isCoreDrop) {
+          ctx.strokeStyle = coreCol + (isCoreDrop ? "dd" : "99");
+          ctx.lineWidth = isCoreDrop ? 2.4 : 1.6;
+          ctx.beginPath();
+          ctx.arc(0, 0, CORE_R + 15, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else {
+        ctx.strokeStyle = coreCol + (isCoreDrop ? "ee" : "aa");
+        ctx.lineWidth = isCoreDrop ? 2.2 : 1.4;
+        ctx.beginPath();
+        ctx.arc(0, 0, CORE_R, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (graph) {
+        const wipText = graph.stats.focusWipLimit != null
+          ? `NOW · ${graph.stats.focusOpen}/${graph.stats.focusWipLimit}`
+          : `NOW · ${graph.stats.focusOpen}`;
+        ctx.font = '700 11.5px Georgia, "Songti SC", serif';
+        ctx.fillStyle = coreCol;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(wipText, 0, -CORE_R - 24);
+      }
+    }
+
+    if (!graph) {
+      ctx.restore();
+      return;
+    }
+
+    const activeId = hoveredId || selectedId;
+    const neighborSet = new Set();
+    if (activeId) {
+      neighborSet.add(activeId);
+      for (const nb of (adjMap.get(activeId) || [])) neighborSet.add(nb.id);
+    }
+    const focusSet = mode === "focus" ? getFocusSet() : null;
+    const q = searchQuery.trim().toLowerCase();
+
+    // 2. Sepia Copperplate Constellation Filaments
+    for (const e of simEdges) {
+      if (!isNodeVisible(e.a) || !isNodeVisible(e.b)) continue;
+      const isHi = activeId && (e.source === activeId || e.target === activeId);
+      const inFocus = !focusSet || (focusSet.has(e.source) && focusSet.has(e.target));
+
+      let alpha = e.crossLane ? (mode === "semantic" ? 0.24 : 0.12) : 0.30;
+      let lw = 0.85;
+      if (isHi) { alpha = 0.82; lw = 1.5; }
+      else if (activeId) { alpha = 0.04; }
+      else if (!inFocus) { alpha = 0.035; }
+
+      ctx.strokeStyle = isHi
+        ? "rgba(42, 30, 18, 0.82)"
+        : `rgba(68, 52, 34, ${alpha})`;
+      ctx.lineWidth = lw / Math.max(0.65, Math.min(cam.scale, 1.4));
+      ctx.beginPath();
+      ctx.moveTo(e.a.x, e.a.y);
+      ctx.lineTo(e.b.x, e.b.y);
+      ctx.stroke();
+    }
+
+    // 3. Draw Crisp Star Nodes
+    const labelCandidates = [];
+    for (const n of simNodes) {
+      if (!isNodeVisible(n)) continue;
+      const matchesSearch = !q || n.text.toLowerCase().includes(q) || n.laneTitle.toLowerCase().includes(q) || n.concepts.some((c) => c.includes(q));
+      const isSel = n.id === selectedId;
+      const isHov = n.id === hoveredId;
+      const isNb = activeId && neighborSet.has(n.id);
+      const inFocus = !focusSet || focusSet.has(n.id);
+
+      let alpha = 1.0;
+      if (q && !matchesSearch) alpha = 0.12;
+      else if (activeId && !isNb) alpha = 0.18;
+      else if (!inFocus) alpha = 0.14;
+
+      // 3. Draw Tactile Nano Banana Star Sprites (with crisp domain rims & vector fallback)
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const col = n.done ? "#58a67d" : n.color;
+
+      if (n.role === "icebox" || n.role === "done") {
+        if (SPRITES.icebox.ready) {
+          const sz = n.r * (isSel || isHov ? 3.5 : 2.95);
+          // Subtle domain/done tint behind the silver 4-point starlet
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r * 0.72, 0, Math.PI * 2);
+          ctx.fillStyle = col + "38";
+          ctx.fill();
+          ctx.drawImage(SPRITES.icebox, n.x - sz / 2, n.y - sz / 2, sz, sz);
+        } else {
+          drawStarburst(n.x, n.y, n.r * (isSel || isHov ? 1.55 : 1.15), col, alpha);
+        }
+        if (isSel || isHov || (q && matchesSearch)) {
+          ctx.strokeStyle = isSel ? "#eceef2" : col;
+          ctx.lineWidth = 1.3 / Math.max(0.6, cam.scale);
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + 6, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else if (n.role === "focus") {
+        // Antique brushed brass star medallion for NOW core
+        const sz = n.r * (isSel || isHov ? 3.05 : 2.72);
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, n.r + 5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(212, 162, 89, 0.14)";
+        ctx.fill();
+        if (SPRITES.focus.ready) {
+          ctx.drawImage(SPRITES.focus, n.x - sz / 2, n.y - sz / 2, sz, sz);
+        } else {
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+          ctx.fillStyle = col;
+          ctx.fill();
+        }
+        if (n.done) {
+          ctx.strokeStyle = "#58a67d";
+          ctx.lineWidth = 2.0 / Math.max(0.6, cam.scale);
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + 3.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (isSel || (q && matchesSearch)) {
+          ctx.strokeStyle = "#eceef2";
+          ctx.lineWidth = 1.8 / Math.max(0.6, cam.scale);
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + 8.5, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (isHov) {
+          ctx.strokeStyle = "#d4a259";
+          ctx.lineWidth = 1.4 / Math.max(0.6, cam.scale);
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + 7, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else {
+        // Active domain star: brushed platinum observatory jewel + crisp domain color rim
+        const sz = n.r * (isSel || isHov ? 2.65 : 2.38);
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, n.r + 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = col + "28";
+        ctx.fill();
+        ctx.strokeStyle = col + (isSel || isHov ? "f0" : "99");
+        ctx.lineWidth = (isSel || isHov ? 1.8 : 1.25) / Math.max(0.6, cam.scale);
+        ctx.stroke();
+
+        if (SPRITES.active.ready) {
+          ctx.drawImage(SPRITES.active, n.x - sz / 2, n.y - sz / 2, sz, sz);
+        } else {
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+          ctx.fillStyle = col;
+          ctx.fill();
+        }
+
+        if (isSel || (q && matchesSearch)) {
+          ctx.strokeStyle = "#eceef2";
+          ctx.lineWidth = 1.8 / Math.max(0.6, cam.scale);
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + 7.5, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (n.pinned) {
+          ctx.strokeStyle = "rgba(236,238,242,0.45)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 2]);
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + 6, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+      ctx.restore();
+
+      let priority = 0;
+      if (isSel) priority = 1000;
+      else if (isHov) priority = 900;
+      else if (q && matchesSearch) priority = 800;
+      else if (isNb) priority = 700;
+      else if (n.role === "focus") priority = 620;
+      else if (n.role === "active" && cam.scale >= 0.48) priority = 340 + n.degree * 25;
+      else if (n.role === "icebox" && (cam.scale >= 0.92 || n.degree >= 4)) priority = 120 + n.degree * 15;
+      else if (n.role === "done" && cam.scale >= 1.05) priority = 90;
+
+      if (priority > 0 && alpha > 0.32) {
+        labelCandidates.push({ n, priority, alpha });
+      }
+    }
+
+    // 3.5. Expanding birth ripples for newly created stars
+    const nowMs = performance.now();
+    for (let i = birthRipples.length - 1; i >= 0; i--) {
+      const rp = birthRipples[i];
+      const t = (nowMs - rp.start) / rp.dur;
+      if (t >= 1) { birthRipples.splice(i, 1); continue; }
+      const ease = 1 - Math.pow(1 - t, 3);
+      ctx.save();
+      ctx.globalAlpha = (1 - t) * 0.85;
+      ctx.strokeStyle = rp.color;
+      ctx.lineWidth = 2.0 / Math.max(0.6, cam.scale);
+      ctx.beginPath();
+      ctx.arc(rp.x, rp.y, 10 + ease * 58, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+
+    // 4. Clean Screen-Space Editorial Labels with Collision Culling
+    labelCandidates.sort((a, b) => b.priority - a.priority);
+    const placed = [];
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+
+    for (const item of labelCandidates) {
+      const { n, priority, alpha } = item;
+      const p = worldToScreen(n.x, n.y);
+      if (p.x < -120 || p.x > W + 120 || p.y < -30 || p.y > H + 30) continue;
+
+      const isHi = priority >= 620;
+      const fontSize = isHi ? 12 : 11;
+      ctx.font = `${isHi ? 500 : 400} ${fontSize}px -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif`;
+      const maxChars = cam.scale > 1.25 ? 40 : isHi ? 30 : 22;
+      const text = truncateLabel(n.text, maxChars);
+      const tw = ctx.measureText(text).width;
+      const lx = p.x + (n.r + 6) * cam.scale + 4;
+      const ly = p.y;
+      const box = { x1: lx - 3, y1: ly - 9, x2: lx + tw + 4, y2: ly + 9 };
+
+      let collides = false;
+      if (priority < 850) {
+        for (const b of placed) {
+          if (!(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2)) {
+            collides = true;
+            break;
+          }
+        }
+      }
+      if (collides) continue;
+      placed.push(box);
+
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, alpha);
+      ctx.fillStyle = "rgba(244, 235, 216, 0.88)";
+      ctx.strokeStyle = "rgba(126, 110, 88, 0.28)";
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.roundRect(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = isHi ? "#241d15" : "#4a3d2d";
+      ctx.fillText(text, lx, ly + 0.5);
+      ctx.restore();
+    }
+
+    // 5. Drag-to-rezone subtle precision tag
+    if (dragNode && dragMoved && dropTargetLaneId && dropTargetLaneId !== dragNode.laneId) {
+      const targetLane = graph.lanes.find((l) => l.id === dropTargetLaneId);
+      if (targetLane) {
+        const msg = `Move → ${targetLane.title}`;
+        ctx.font = '600 11.5px Georgia, "Songti SC", serif';
+        const tw = ctx.measureText(msg).width;
+        const bx = pointerScreen.x + 14;
+        const by = pointerScreen.y - 26;
+        ctx.fillStyle = "#f4ebd8";
+        ctx.strokeStyle = targetLane.color;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw + 16, 24, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#241d15";
+        ctx.fillText(msg, bx + 8, by + 12.5);
+      }
+    }
+  }
+
+  function hitTest(sx, sy) {
+    const w = screenToWorld(sx, sy);
+    let best = null;
+    let bestD = Infinity;
+    for (const n of simNodes) {
+      if (!isNodeVisible(n)) continue;
+      const d = Math.hypot(w.x - n.x, w.y - n.y);
+      const hitR = Math.max(n.r + 7, 13 / cam.scale);
+      if (d <= hitR && d < bestD) {
+        best = n;
+        bestD = d;
+      }
+    }
+    return best;
+  }
+
+  function flyTo(wx, wy, targetScale) {
+    cam.tx = wx; cam.ty = wy; cam.tScale = targetScale; cam.animating = true;
+  }
+
+  function fitCamera(animate = true) {
+    const vis = simNodes.filter(isNodeVisible);
+    const radius = showDone ? DONE_R + 70 : ICEBOX_R + 70;
+    const s = Math.max(0.28, Math.min(1.05, Math.min(W / (radius * 2.15), H / (radius * 2.15))));
+    if (animate) flyTo(0, 0, s);
+    else { cam.x = cam.tx = 0; cam.y = cam.ty = 0; cam.scale = cam.tScale = s; cam.animating = false; }
+  }
+
+  // Pointer Events (coordinates relative to canvas below topbar)
+  function canvasPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    closeQuickAdd();
+    closeSourcePopover();
+    closeGroupPopover();
+    const pos = canvasPos(e);
+    pointerScreen = pos;
+    pointerWorld = screenToWorld(pos.x, pos.y);
+    const hit = hitTest(pos.x, pos.y);
+    if (hit) {
+      dragNode = hit;
+      dragMoved = false;
+      dragStartScreen = { x: pos.x, y: pos.y };
+      dropTargetLaneId = hit.laneId;
+      canvas.classList.add("dragging");
+      canvas.setPointerCapture(e.pointerId);
+    } else {
+      isPanning = true;
+      panStart = { x: pos.x, y: pos.y, camX: cam.x, camY: cam.y };
+      cam.animating = false;
+      canvas.classList.add("dragging");
+      canvas.setPointerCapture(e.pointerId);
+    }
+  });
+
+  canvas.addEventListener("pointermove", (e) => {
+    const pos = canvasPos(e);
+    pointerScreen = pos;
+    pointerWorld = screenToWorld(pos.x, pos.y);
+    if (dragNode) {
+      if (!dragMoved && Math.hypot(pos.x - dragStartScreen.x, pos.y - dragStartScreen.y) > 6) {
+        dragMoved = true;
+      }
+      if (dragMoved) {
+        dragNode.x = pointerWorld.x;
+        dragNode.y = pointerWorld.y;
+        dragNode.vx = 0; dragNode.vy = 0;
+        simEnergy = Math.max(simEnergy, 0.25);
+        const zone = mode !== "semantic" ? detectZoneLane(dragNode.x, dragNode.y) : null;
+        dropTargetLaneId = zone ? zone.id : dragNode.laneId;
+        hideTooltip();
+      }
+      return;
+    }
+    if (isPanning) {
+      cam.x = panStart.camX - (pos.x - panStart.x) / cam.scale;
+      cam.y = panStart.camY - (pos.y - panStart.y) / cam.scale;
+      hideTooltip();
+      return;
+    }
+
+    const hit = hitTest(pos.x, pos.y);
+    hoveredId = hit ? hit.id : null;
+    canvas.classList.toggle("pointer", !!hit);
+    if (hit) showTooltip(hit, e.clientX, e.clientY);
+    else hideTooltip();
+  });
+
+  canvas.addEventListener("pointerup", async (e) => {
+    canvas.classList.remove("dragging");
+    const pos = canvasPos(e);
+    if (dragNode) {
+      const node = dragNode;
+      const moved = dragMoved;
+      const targetLaneId = dropTargetLaneId;
+      dragNode = null;
+      dropTargetLaneId = null;
+
+      if (!moved) {
+        selectedId = node.id;
+        renderInspector();
+      } else if (mode !== "semantic" && targetLaneId && targetLaneId !== node.laneId) {
+        const lane = graph.lanes.find((l) => l.id === targetLaneId);
+        const res = await mutate({ action: "move", cardId: node.id, laneId: targetLaneId });
+        if (res) {
+          simEnergy = Math.max(simEnergy, 0.85);
+          showToast(`Moved → ${lane ? lane.title : targetLaneId}`, true);
+        }
+      } else {
+        node.pinned = { x: Math.round(node.x), y: Math.round(node.y) };
+        await mutate({ action: "pin", cardId: node.id, x: node.x, y: node.y }, true);
+      }
+      return;
+    }
+    if (isPanning) {
+      const dist = Math.hypot(pos.x - panStart.x, pos.y - panStart.y);
+      isPanning = false;
+      if (dist < 4 && selectedId) closeInspector();
+    }
+  });
+
+  canvas.addEventListener("dblclick", (e) => {
+    const pos = canvasPos(e);
+    const hit = hitTest(pos.x, pos.y);
+    if (hit) {
+      flyTo(hit.x, hit.y, Math.max(1.25, cam.scale));
+      selectedId = hit.id;
+      renderInspector();
+      return;
+    }
+    if (!graph) { openSourcePopover(true); return; }
+    const w = screenToWorld(pos.x, pos.y);
+    const zone = detectZoneLane(w.x, w.y);
+    openQuickAdd(e.clientX, e.clientY, zone ? zone.id : null, w);
+  });
+
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    cam.animating = false;
+    const pos = canvasPos(e);
+    const before = screenToWorld(pos.x, pos.y);
+    const factor = Math.exp(-e.deltaY * 0.0012);
+    cam.scale = Math.max(0.24, Math.min(3.2, cam.scale * factor));
+    const after = screenToWorld(pos.x, pos.y);
+    cam.x += before.x - after.x;
+    cam.y += before.y - after.y;
+  }, { passive: false });
+
+  // Tooltip
+  const tooltipEl = document.getElementById("tooltip");
+  function showTooltip(node, sx, sy) {
+    const nbs = adjMap.get(node.id) || [];
+    tooltipEl.innerHTML =
+      `<div style="font-weight:600;color:#241d15">${escapeHtml(node.text)}</div>` +
+      `<div class="tt-meta"><span style="color:${node.color}">● ${escapeHtml(node.laneTitle)}</span><span>${nbs.length} links</span></div>`;
+    tooltipEl.style.left = Math.min(innerWidth - 296, sx + 14) + "px";
+    tooltipEl.style.top = Math.min(innerHeight - 80, sy + 14) + "px";
+    tooltipEl.classList.add("visible");
+  }
+  function hideTooltip() { tooltipEl.classList.remove("visible"); }
+
+  // Topbar & Telemetry
+  function updateTopbar() {
+    const dot = document.getElementById("sync-dot");
+    const label = document.getElementById("source-label");
+    if (!graph) {
+      dot.classList.add("disconnected");
+      label.textContent = "Connect TODO.md...";
+      return;
+    }
+    dot.classList.remove("disconnected");
+    const shortDir = graph.fileDir || "";
+    label.textContent = shortDir ? `${graph.fileName} · ${shortDir}` : graph.fileName;
+    document.getElementById("tel-counts").textContent = `${graph.stats.open} open · ${graph.stats.done} done`;
+    document.getElementById("tel-links").textContent = `${graph.stats.edgeCount} filaments`;
+    updateCapturePillLabel();
+  }
+
+  // Source File Connector Popover
+  const spEl = document.getElementById("source-popover");
+  const spInput = document.getElementById("sp-input");
+  const spErr = document.getElementById("sp-err");
+  const spList = document.getElementById("sp-list");
+
+  async function openSourcePopover(centered = false) {
+    spEl.classList.toggle("centered", centered);
+    spEl.classList.add("open");
+    spErr.classList.remove("show");
+    spInput.value = activeFile || "";
+    try {
+      const res = await fetch(`/api/files?token=${encodeURIComponent(TOKEN)}`);
+      if (res.ok) {
+        const data = await res.json();
+        renderFileCandidates(data.files || []);
+      }
+    } catch {}
+    setTimeout(() => spInput.focus(), 10);
+  }
+  function closeSourcePopover() {
+    if (!graph) return; // keep open if no file connected yet
+    spEl.classList.remove("open", "centered");
+  }
+
+  function renderFileCandidates(files) {
+    spList.innerHTML = "";
+    if (!files.length) {
+      spList.innerHTML = `<div class="sp-sub">No TODO.md files auto-detected. Paste an absolute .md path above.</div>`;
+      return;
+    }
+    for (const f of files) {
+      const btn = document.createElement("button");
+      btn.className = "sp-item" + (activeFile && f.path.toLowerCase() === activeFile.toLowerCase() ? " active" : "");
+      btn.innerHTML =
+        `<div style="min-width:0"><div class="sp-item-name">${escapeHtml(f.name)}</div><div class="sp-item-dir">${escapeHtml(f.dir)}</div></div>` +
+        `<span class="sp-badge">${escapeHtml(f.source)}</span>`;
+      btn.onclick = () => connectToFile(f.path);
+      spList.appendChild(btn);
+    }
+  }
+
+  async function connectToFile(filePath) {
+    spErr.classList.remove("show");
+    try {
+      const res = await fetch("/api/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TodoCanvas-Token": TOKEN },
+        body: JSON.stringify({ file: filePath }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        spErr.textContent = data.error || `Error ${res.status}`;
+        spErr.classList.add("show");
+        return;
+      }
+      activeFile = data.filePath;
+      selectedId = null;
+      closeInspector();
+      spEl.classList.remove("open", "centered");
+      mergeGraph(data, true);
+      connectSse(activeFile);
+      showToast(`Connected ${data.fileName}`);
+    } catch (err) {
+      spErr.textContent = err.message;
+      spErr.classList.add("show");
+    }
+  }
+
+  document.getElementById("source-btn").onclick = () => {
+    if (spEl.classList.contains("open") && graph) closeSourcePopover();
+    else openSourcePopover(false);
+  };
+  document.getElementById("sp-connect").onclick = () => connectToFile(spInput.value.trim());
+  spInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); connectToFile(spInput.value.trim()); }
+    if (e.key === "Escape") closeSourcePopover();
+  });
+
+  // Inspector
+  const inspectorEl = document.getElementById("inspector");
+  const inspTitleEl = document.getElementById("insp-title");
+  const inspSwitch = document.getElementById("insp-switch");
+
+  function closeInspector() {
+    selectedId = null;
+    inspectorEl.classList.remove("open");
+  }
+
+  function renderInspector() {
+    const n = simById.get(selectedId);
+    if (!n) { closeInspector(); return; }
+    inspectorEl.classList.add("open");
+    const emb = document.getElementById("insp-emblem");
+    emb.style.borderColor = n.color + "88";
+    const embImg = document.getElementById("insp-emblem-img");
+    if (embImg) embImg.src = spriteUrlForRole(n.role);
+    inspTitleEl.value = n.text;
+    const nbs = (adjMap.get(n.id) || []).sort((a, b) => b.weight - a.weight);
+    document.getElementById("insp-submeta").textContent = `${n.laneTitle} · Connected ${nbs.length}`;
+
+    const pill = document.getElementById("insp-status-pill");
+    pill.textContent = n.done ? "● COMPLETED" : n.role === "focus" ? "● IN FOCUS" : "● OPEN";
+    pill.classList.toggle("done", n.done);
+    inspSwitch.classList.toggle("on", n.done);
+    inspSwitch.setAttribute("aria-checked", String(n.done));
+
+    const tagsEl = document.getElementById("insp-tags");
+    tagsEl.innerHTML = `<span class="tag-chip"><span class="tag-dot" style="background:${n.color}"></span>${escapeHtml(n.laneTitle)}</span>`;
+    for (const c of n.concepts) {
+      tagsEl.innerHTML += `<span class="tag-chip">${escapeHtml(c)}</span>`;
+    }
+
+    const nbWrap = document.getElementById("insp-neighbors-wrap");
+    const nbList = document.getElementById("insp-neighbors");
+    nbList.innerHTML = "";
+    nbWrap.style.display = nbs.length ? "block" : "none";
+    for (const nb of nbs.slice(0, 6)) {
+      const target = simById.get(nb.id);
+      if (!target) continue;
+      const item = document.createElement("button");
+      item.className = "neighbor-item";
+      item.innerHTML =
+        `<span class="nb-arrow">→</span>` +
+        `<span>${escapeHtml(truncateLabel(target.text, 30))}</span>` +
+        `<span class="nb-shared">${escapeHtml((nb.shared || []).slice(0, 1).join(""))}</span>`;
+      item.onclick = () => {
+        selectedId = target.id;
+        flyTo(target.x, target.y, Math.max(1.15, cam.scale));
+        renderInspector();
+      };
+      nbList.appendChild(item);
+    }
+
+    const moves = document.getElementById("insp-moves");
+    moves.innerHTML = "";
+    for (const l of graph.lanes) {
+      const btn = document.createElement("button");
+      btn.className = "move-pill" + (l.id === n.laneId ? " current" : "");
+      btn.innerHTML = `<span class="tag-dot" style="background:${l.color}"></span>${escapeHtml(l.title)}`;
+      btn.onclick = async () => {
+        if (l.id === n.laneId) return;
+        const res = await mutate({ action: "move", cardId: n.id, laneId: l.id });
+        if (res) {
+          simEnergy = Math.max(simEnergy, 0.85);
+          showToast(`Moved → ${l.title}`, true);
+        }
+      };
+      moves.appendChild(btn);
+    }
+    const newGroupBtn = document.createElement("button");
+    newGroupBtn.type = "button";
+    newGroupBtn.className = "add-group-pill";
+    newGroupBtn.textContent = "+ New Group";
+    newGroupBtn.onclick = () => openGroupPopover({ moveCardId: n.id });
+    moves.appendChild(newGroupBtn);
+
+    document.getElementById("insp-unpin").style.display = n.pinned ? "flex" : "none";
+  }
+
+  document.getElementById("insp-close").onclick = closeInspector;
+  inspSwitch.onclick = async () => {
+    if (!selectedId) return;
+    await mutate({ action: "toggle", cardId: selectedId });
+    showToast("Status updated", true);
+  };
+  inspTitleEl.addEventListener("keydown", async (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!selectedId) return;
+      const next = inspTitleEl.value.trim();
+      if (next) {
+        await mutate({ action: "edit", cardId: selectedId, text: next });
+        showToast("Saved", true);
+      }
+    }
+  });
+  document.getElementById("insp-promote").onclick = async () => {
+    if (!selectedId || !graph) return;
+    const focusLane = graph.lanes.find((l) => l.role === "focus");
+    if (!focusLane) return;
+    await mutate({ action: "move", cardId: selectedId, laneId: focusLane.id });
+    flyTo(0, 0, 1.2);
+    showToast(`Promoted → ${focusLane.title}`, true);
+  };
+  document.getElementById("insp-unpin").onclick = async () => {
+    if (!selectedId) return;
+    await mutate({ action: "unpin", cardId: selectedId });
+    simEnergy = 0.6;
+  };
+  document.getElementById("insp-delete").onclick = async () => {
+    if (!selectedId) return;
+    const id = selectedId;
+    closeInspector();
+    await mutate({ action: "delete", cardId: id });
+    showToast("Star removed", true);
+  };
+
+  // Ergonomic Bottom-Center Quick-Capture Composer
+  const captureDock = document.getElementById("capture-dock");
+  const capturePill = document.getElementById("capture-pill");
+  const capturePillIcon = document.getElementById("capture-pill-icon");
+  const capturePillLabel = document.getElementById("capture-pill-label");
+  const ccStarPreview = document.getElementById("cc-star-preview");
+  const ccLanesEl = document.getElementById("cc-lanes");
+  const ccPinTag = document.getElementById("cc-pin-tag");
+  const qaInput = document.getElementById("qa-input");
+
+  let qaLaneId = null;
+  let qaManualLane = false;
+  let qaAutoSuggested = false;
+  let qaWorldPos = null;
+
+  function shortLaneTitle(title) {
+    return String(title || "").replace(/\s*\([^)]*\)\s*/g, "").trim() || title;
+  }
+
+  function getCaptureLanes() {
+    if (!graph || !graph.lanes) return [];
+    // Show non-done lanes first; keep Done at the end only if showDone is active
+    return graph.lanes.filter((l) => showDone || l.role !== "done");
+  }
+
+  function updateCapturePillLabel() {
+    const lanes = getCaptureLanes();
+    const chosen = lanes.find((l) => l.id === qaLaneId) || lanes[0];
+    if (!chosen) {
+      capturePillLabel.textContent = "Add a star...";
+      return;
+    }
+    capturePillIcon.src = spriteUrlForRole(chosen.role);
+    capturePillLabel.textContent = `Add a star to ${shortLaneTitle(chosen.title)}...`;
+  }
+
+  function renderCaptureLanes() {
+    const lanes = getCaptureLanes();
+    if (!lanes.length) return;
+    if (!lanes.some((l) => l.id === qaLaneId)) qaLaneId = lanes[0].id;
+    const chosen = lanes.find((l) => l.id === qaLaneId) || lanes[0];
+    ccStarPreview.src = spriteUrlForRole(chosen.role);
+    ccLanesEl.innerHTML = "";
+    for (const l of lanes) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSel = l.id === qaLaneId;
+      btn.className = "cc-lane-pill" + (isSel ? " selected" : "");
+      btn.innerHTML =
+        `<span class="tag-dot" style="background:${l.color}"></span>` +
+        `<span>${escapeHtml(shortLaneTitle(l.title))}</span>` +
+        (isSel && qaAutoSuggested ? `<span class="cc-lane-auto">auto</span>` : "");
+      btn.onclick = () => {
+        qaLaneId = l.id;
+        qaManualLane = true;
+        qaAutoSuggested = false;
+        renderCaptureLanes();
+        updateCapturePillLabel();
+        qaInput.focus();
+      };
+      ccLanesEl.appendChild(btn);
+    }
+    const addLaneBtn = document.createElement("button");
+    addLaneBtn.type = "button";
+    addLaneBtn.className = "add-group-pill";
+    addLaneBtn.textContent = "+ Group";
+    addLaneBtn.onclick = () => openGroupPopover({ selectInCapture: true });
+    ccLanesEl.appendChild(addLaneBtn);
+  }
+
+  function suggestLaneForText(text) {
+    if (!graph || !text || text.length < 2) return null;
+    const lower = text.toLowerCase();
+    const lanes = getCaptureLanes();
+    const rules = [
+      { keys: ["sae", "mechinterp", "circuit", "steering", "interpret", "ablation", "activation", "neuron", "probe", "解釋", "特徵"], match: (l) => /mech|interp/i.test(l.title) },
+      { keys: ["blog", "study", "read", "book", "latin", "note", "write", "essay", "學習", "筆記", "閱讀", "文章"], match: (l) => /study|blog|learn/i.test(l.title) },
+      { keys: ["finetune", "train", "paper", "arxiv", "eval", "benchmark", "lora", "distill", "dataset", "研究", "訓練", "微調", "論文"], match: (l) => /research|finetune/i.test(l.title) },
+      { keys: ["idea", "maybe", "someday", "later", "icebox", "靈感", "以後", "想法"], match: (l) => l.role === "icebox" },
+      { keys: ["urgent", "today", "now", "asap", "fix", "bug", "今天", "馬上", "修復"], match: (l) => l.role === "focus" },
+    ];
+    for (const r of rules) {
+      if (r.keys.some((k) => lower.includes(k))) {
+        const found = lanes.find(r.match);
+        if (found) return found.id;
+      }
+    }
+    return null;
+  }
+
+  function openQuickAdd(_sx, _sy, defaultLaneId, worldPos = null) {
+    if (!graph) { openSourcePopover(true); return; }
+    qaWorldPos = worldPos;
+    const lanes = getCaptureLanes();
+    if (defaultLaneId && lanes.some((l) => l.id === defaultLaneId)) {
+      qaLaneId = defaultLaneId;
+      qaManualLane = true;
+    } else if (!qaLaneId || !lanes.some((l) => l.id === qaLaneId)) {
+      qaLaneId = lanes[0]?.id || null;
+      qaManualLane = false;
+    }
+    qaAutoSuggested = false;
+    ccPinTag.classList.toggle("visible", !!qaWorldPos);
+    renderCaptureLanes();
+    captureDock.classList.add("expanded");
+    qaInput.value = "";
+    setTimeout(() => qaInput.focus(), 10);
+  }
+
+  function closeQuickAdd() {
+    captureDock.classList.remove("expanded");
+    qaWorldPos = null;
+    qaManualLane = false;
+    qaAutoSuggested = false;
+    ccPinTag.classList.remove("visible");
+  }
+
+  async function submitQuickAdd(keepOpen = false) {
+    const text = qaInput.value.trim();
+    if (!text) return;
+    const targetLaneId = qaLaneId || getCaptureLanes()[0]?.id;
+    const payload = { action: "add", laneId: targetLaneId, text };
+    if (qaWorldPos) { payload.x = qaWorldPos.x; payload.y = qaWorldPos.y; }
+
+    if (keepOpen) {
+      qaInput.value = "";
+      qaWorldPos = null;
+      ccPinTag.classList.remove("visible");
+      qaInput.focus();
+    } else {
+      closeQuickAdd();
+    }
+
+    const res = await mutate(payload);
+    if (res && res.createdId) {
+      const created = simById.get(res.createdId);
+      if (created) {
+        spawnBirthRipple(created.x, created.y, created.color);
+        if (!keepOpen) {
+          selectedId = created.id;
+          renderInspector();
+        }
+      }
+    }
+    const lane = graph?.lanes?.find((l) => l.id === targetLaneId);
+    showToast(`Added → ${lane ? shortLaneTitle(lane.title) : "board"}`, true);
+  }
+
+  capturePill.onclick = () => openQuickAdd(0, 0, qaLaneId, null);
+  ccPinTag.onclick = () => {
+    qaWorldPos = null;
+    ccPinTag.classList.remove("visible");
+    qaInput.focus();
+  };
+  document.getElementById("qa-save").onclick = () => submitQuickAdd(false);
+
+  qaInput.addEventListener("input", () => {
+    if (qaManualLane) return;
+    const suggested = suggestLaneForText(qaInput.value);
+    if (suggested && suggested !== qaLaneId) {
+      qaLaneId = suggested;
+      qaAutoSuggested = true;
+      renderCaptureLanes();
+      updateCapturePillLabel();
+    }
+  });
+
+  qaInput.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const lanes = getCaptureLanes();
+      if (!lanes.length) return;
+      const idx = Math.max(0, lanes.findIndex((l) => l.id === qaLaneId));
+      const next = (idx + (e.shiftKey ? -1 : 1) + lanes.length) % lanes.length;
+      qaLaneId = lanes[next].id;
+      qaManualLane = true;
+      qaAutoSuggested = false;
+      renderCaptureLanes();
+      updateCapturePillLabel();
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitQuickAdd(e.shiftKey);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeQuickAdd();
+    }
+  });
+
+  // Topbar controls
+  document.getElementById("mode-bar").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    setMode(btn.dataset.mode);
+  });
+  function setMode(nextMode) {
+    mode = nextMode;
+    document.querySelectorAll("#mode-bar .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === mode);
+    });
+    simEnergy = 0.9;
+    if (mode === "focus") flyTo(0, 0, 1.0);
+    else fitCamera(true);
+  }
+
+  // New Group / Sector Popover
+  const gpEl = document.getElementById("group-popover");
+  const gpTitleEl = document.getElementById("gp-title");
+  const gpInput = document.getElementById("gp-input");
+  const gpCreateBtn = document.getElementById("gp-create");
+  const gpErr = document.getElementById("gp-err");
+  let gpContext = null;
+
+  function openGroupPopover(context = null) {
+    if (!graph) { openSourcePopover(true); return; }
+    closeSourcePopover();
+    gpContext = context;
+    gpErr.classList.remove("show");
+    gpInput.value = "";
+    if (context && context.moveCardId) {
+      gpTitleEl.textContent = "New Group & Move Star";
+      gpCreateBtn.textContent = "Create & Move";
+    } else {
+      gpTitleEl.textContent = "New Group / Sector";
+      gpCreateBtn.textContent = "Create";
+    }
+    gpEl.classList.add("open");
+    setTimeout(() => gpInput.focus(), 10);
+  }
+
+  function closeGroupPopover() {
+    gpEl.classList.remove("open");
+    gpErr.classList.remove("show");
+    gpContext = null;
+  }
+
+  async function submitNewGroup() {
+    const title = gpInput.value.trim();
+    if (!title) {
+      gpErr.textContent = "Please enter a group name.";
+      gpErr.classList.add("show");
+      return;
+    }
+    gpErr.classList.remove("show");
+    const ctxObj = gpContext;
+    const res = await mutate({ action: "add_lane", title });
+    if (!res) {
+      gpErr.textContent = lastMutateError || "Could not create group.";
+      gpErr.classList.add("show");
+      return;
+    }
+    const newLaneId = res.createdLaneId;
+    closeGroupPopover();
+    simEnergy = Math.max(simEnergy, 0.9);
+
+    if (newLaneId && ctxObj && ctxObj.moveCardId) {
+      const moveRes = await mutate({ action: "move", cardId: ctxObj.moveCardId, laneId: newLaneId });
+      if (moveRes) {
+        simEnergy = Math.max(simEnergy, 0.9);
+        showToast(`Created "${title}" & moved star`, true);
+      }
+    } else {
+      showToast(`Created group → ${title}`, true);
+    }
+
+    if (newLaneId) {
+      const sec = sectorGeom.get(newLaneId);
+      if (sec) spawnBirthRipple(sec.cx, sec.cy, sec.color);
+      if (ctxObj && ctxObj.selectInCapture) {
+        qaLaneId = newLaneId;
+        qaManualLane = true;
+        qaAutoSuggested = false;
+        renderCaptureLanes();
+        updateCapturePillLabel();
+        qaInput.focus();
+      } else {
+        renderCaptureLanes();
+      }
+    }
+  }
+
+  document.getElementById("btn-group").onclick = () => {
+    if (gpEl.classList.contains("open")) closeGroupPopover();
+    else openGroupPopover(null);
+  };
+  gpCreateBtn.onclick = submitNewGroup;
+  gpInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submitNewGroup(); }
+    if (e.key === "Escape") { e.preventDefault(); closeGroupPopover(); }
+  });
+
+  document.getElementById("btn-done").onclick = (e) => {
+    showDone = !showDone;
+    e.currentTarget.classList.toggle("active", showDone);
+    simEnergy = 0.45;
+    renderCaptureLanes();
+  };
+  document.getElementById("btn-fit").onclick = () => fitCamera(true);
+  document.getElementById("btn-add").onclick = () => openQuickAdd(0, 0, null, null);
+
+  const searchInput = document.getElementById("search-input");
+  const searchClear = document.getElementById("search-clear");
+  searchInput.addEventListener("input", () => {
+    searchQuery = searchInput.value;
+    searchClear.classList.toggle("visible", searchQuery.length > 0);
+  });
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && searchQuery.trim()) {
+      const q = searchQuery.trim().toLowerCase();
+      const match = simNodes.find((n) => isNodeVisible(n) && n.text.toLowerCase().includes(q));
+      if (match) {
+        selectedId = match.id;
+        flyTo(match.x, match.y, 1.3);
+        renderInspector();
+      }
+    }
+    if (e.key === "Escape") {
+      searchQuery = ""; searchInput.value = "";
+      searchClear.classList.remove("visible");
+      searchInput.blur();
+    }
+  });
+  searchClear.onclick = () => {
+    searchQuery = ""; searchInput.value = "";
+    searchClear.classList.remove("visible");
+  };
+
+  // Keyboard shortcuts
+  addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+      const tag = document.activeElement?.tagName;
+      if (tag !== "INPUT" && tag !== "TEXTAREA") {
+        e.preventDefault();
+        performUndo();
+        return;
+      }
+    }
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "/") { e.preventDefault(); searchInput.focus(); }
+    else if (e.key === "1") setMode("atlas");
+    else if (e.key === "2") setMode("semantic");
+    else if (e.key === "3") setMode("focus");
+    else if (e.key === "o" || e.key === "O") { e.preventDefault(); openSourcePopover(false); }
+    else if (e.key === "f" || e.key === "F" || e.key === "0") fitCamera(true);
+    else if (e.key === "c" || e.key === "C") flyTo(0, 0, 1.25);
+    else if (e.key === "d" || e.key === "D") document.getElementById("btn-done").click();
+    else if (e.key === "g" || e.key === "G") { e.preventDefault(); openGroupPopover(null); }
+    else if (e.key === "n" || e.key === "N") { e.preventDefault(); openQuickAdd(0, 0, null, null); }
+    else if (e.key === "Escape") { closeInspector(); closeQuickAdd(); closeSourcePopover(); closeGroupPopover(); }
+  });
+
+  let lastMutateError = "";
+  async function mutate(body, silent = false) {
+    lastMutateError = "";
+    try {
+      const res = await fetch("/api/mutate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TodoCanvas-Token": TOKEN },
+        body: JSON.stringify({ file: activeFile, ...body }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        lastMutateError = data.error || `HTTP ${res.status}`;
+        throw new Error(lastMutateError);
+      }
+      if (!silent && data && data.nodes) {
+        mergeGraph(data, false);
+      }
+      return data;
+    } catch (err) {
+      showToast("Sync error: " + err.message);
+      return null;
+    }
+  }
+
+  function connectSse(filePath) {
+    if (eventSource) {
+      try { eventSource.close(); } catch {}
+    }
+    eventSource = new EventSource(`/events?file=${encodeURIComponent(filePath)}&token=${encodeURIComponent(TOKEN)}`);
+    eventSource.addEventListener("graph", (ev) => {
+      try {
+        const next = JSON.parse(ev.data);
+        if (!graph || next.hash !== graph.hash) {
+          mergeGraph(next, false);
+        }
+      } catch {}
+    });
+  }
+
+  async function bootstrap() {
+    try {
+      const url = `/api/graph?token=${encodeURIComponent(TOKEN)}` + (activeFile ? `&file=${encodeURIComponent(activeFile)}` : "");
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.empty) {
+        renderFileCandidates(data.files || []);
+        openSourcePopover(true);
+        return;
+      }
+      activeFile = data.filePath;
+      mergeGraph(data, true);
+      connectSse(activeFile);
+    } catch (err) {
+      openSourcePopover(true);
+      showToast("Could not load graph: " + err.message);
+    }
+  }
+
+  requestAnimationFrame(render);
+  bootstrap();
+})();
+</script>
+</body>
+</html>
