@@ -1,0 +1,14 @@
+schema = 1
+id = "tern-postboy"
+name = "Postboy"
+version = "0.1.0"
+description = "Send HTTP requests with curl and inspect the response in Tern."
+icon = "globe"
+host = "host.luau"
+window = "window.luau"
+styles = ["postboy.css"]
+
+[[blocks]]
+id = "request"
+title = "Postboy request"
+palette = false

@@ -1,0 +1,38 @@
+/* Postboy request block (plugin.tern-postboy.request). Tern's node kinds set
+   layout and color; these rules set padding, widths, fonts and scrolling. */
+
+.sf-main[data-surface='plugin.tern-postboy.request'] {
+	padding: 12px 16px;
+}
+
+/* The URL input fills the rest of the row; the method select and Send keep their width. */
+[data-surface='plugin.tern-postboy.request'] [data-role='postboy.line'] > .sf-input {
+	flex: 1 1 0;
+	min-width: 0;
+}
+
+/* The headers and body editors use a monospace font. */
+[data-surface='plugin.tern-postboy.request'] [data-role='postboy.request'] .sf-editor {
+	font-family: var(--mono);
+	font-variant-numeric: tabular-nums;
+}
+
+/* Response headers use tabular digits, and long values wrap at any character. */
+[data-surface='plugin.tern-postboy.request'] [data-role='postboy.response'] .sf-kv {
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: anywhere;
+}
+
+/* Long response bodies scroll inside their section, up to 60% of the viewport height. */
+[data-surface='plugin.tern-postboy.request'] [data-role='postboy.response'] .sf-code {
+	max-height: 60vh;
+	overflow: auto;
+}
+
+[data-surface='plugin.tern-postboy.request'] [data-role='postboy.status'] .sf-badge {
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-dock[data-surface='plugin.tern-postboy.request'] [data-role='postboy.legend'] {
+	padding: 4px 16px;
+}

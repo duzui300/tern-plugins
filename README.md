@@ -11,6 +11,8 @@ A small collection of plugins for [Tern](https://stencil.so/tern), Stencil's Rus
 | [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board with drag-and-drop lanes, balanced columns, a docked card inspector, live disk sync, and in-place `TODO.md` editing. | Available |
 | [Todo Canvas](plugins/TodoCanvas/README.md) | An interactive 19th-century uranographic constellation atlas for Markdown TODO files with semantic links, drag-and-drop group management, Quick-Capture, and lossless two-way sync. | Available |
 | [Bosquejo](plugins/Bosquejo/README.md) | A spatial drill-down directory explorer block with nested module cards, file-type composition bars, Git priority sorting, sibling-jump breadcrumbs, native instant preview, fuzzy folder jump, rename, and two-step delete. | Available |
+| [Postboy](plugins/tern-postboy/README.md) | Send HTTP requests with curl in a pane beside the terminal, with a colored status badge, highlighted JSON, HTML and XML bodies, and a paste-a-curl-command import. | Available |
+| [Linear](plugins/linear/README.md) | Your Linear issues as a board or table with search, filters and a detail drawer, plus keys to assign, move, comment on and create issues. | Available |
 
 ## Install
 
