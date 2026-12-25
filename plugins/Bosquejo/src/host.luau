@@ -189,6 +189,105 @@ local GIT_TONE = {
 	R = "accent",
 }
 
+local DEFAULT_IGNORED_DIR_NAMES: { [string]: boolean } = {
+	[".git"] = true,
+	node_modules = true,
+	dist = true,
+	build = true,
+	target = true,
+	[".next"] = true,
+	[".nuxt"] = true,
+	[".venv"] = true,
+	venv = true,
+	__pycache__ = true,
+	[".cache"] = true,
+	coverage = true,
+	[".turbo"] = true,
+	[".parcel-cache"] = true,
+}
+
+local ALLOWED_HIDDEN_FILES: { [string]: boolean } = {
+	[".env.example"] = true,
+	[".gitignore"] = true,
+	[".editorconfig"] = true,
+}
+
+local KIND_BY_EXT: { [string]: string } = {
+	ts = "code",
+	tsx = "code",
+	js = "code",
+	jsx = "code",
+	mjs = "code",
+	cjs = "code",
+	luau = "code",
+	lua = "code",
+	rs = "code",
+	go = "code",
+	py = "code",
+	java = "code",
+	kt = "code",
+	c = "code",
+	cpp = "code",
+	h = "code",
+	hpp = "code",
+	cs = "code",
+	rb = "code",
+	php = "code",
+	swift = "code",
+	sh = "code",
+	bash = "code",
+	ps1 = "code",
+	sql = "code",
+	vue = "code",
+	svelte = "code",
+	css = "code",
+	scss = "code",
+	less = "code",
+	html = "code",
+	xml = "code",
+	zig = "code",
+	md = "doc",
+	mdx = "doc",
+	txt = "doc",
+	rst = "doc",
+	adoc = "doc",
+	org = "doc",
+	pdf = "doc",
+	png = "media",
+	jpg = "media",
+	jpeg = "media",
+	gif = "media",
+	webp = "media",
+	svg = "media",
+	bmp = "media",
+	ico = "media",
+	avif = "media",
+	mp4 = "media",
+	webm = "media",
+	mov = "media",
+	mp3 = "media",
+	wav = "media",
+	ogg = "media",
+	flac = "media",
+	glb = "media",
+	gltf = "media",
+	json = "config",
+	jsonc = "config",
+	toml = "config",
+	yaml = "config",
+	yml = "config",
+	ini = "config",
+	env = "config",
+	conf = "config",
+	cfg = "config",
+	lock = "config",
+	editorconfig = "config",
+	gitignore = "config",
+	npmrc = "config",
+	dockerfile = "config",
+	makefile = "config",
+}
+
 local mounted_states: { [any]: boolean } = {}
 local next_timer_id = 0
 
@@ -1697,6 +1796,7 @@ end
 
 local function compute_projection(state: any): Projection
 	local snap = state.snapshot
+	local snap_ver = state.snap_ver or 0
 	local drill_path = state.drill_path or ""
 	local query = state.query or ""
 	local git_only = state.git_only == true
@@ -1709,6 +1809,7 @@ local function compute_projection(state: any): Projection
 	local cached = state._proj_cache
 	if cached
 		and cached.snap == snap
+		and cached.snap_ver == snap_ver
 		and cached.drill_path == drill_path
 		and cached.query == query
 		and cached.git_only == git_only
@@ -1745,6 +1846,7 @@ local function compute_projection(state: any): Projection
 
 	state._proj_cache = {
 		snap = snap,
+		snap_ver = snap_ver,
 		drill_path = drill_path,
 		query = query,
 		git_only = git_only,
@@ -1900,6 +2002,41 @@ local function cache_delete_root(state: any, root: string, show_hidden: boolean)
 			if order[i] == key then
 				table.remove(order, i)
 				break
+			end
+		end
+	end
+end
+
+local function paths_overlap(a: string?, b: string?): boolean
+	if type(a) ~= "string" or type(b) ~= "string" or a == "" or b == "" then
+		return false
+	end
+	return same_root(a, b) or relative_subpath(a, b) ~= nil or relative_subpath(b, a) ~= nil
+end
+
+local function invalidate_related_root_caches(state: any, mutated_root: string)
+	local cache = state.root_cache
+	if not cache then
+		return
+	end
+	local norm = normalize_root(mutated_root)
+	if norm == "" then
+		return
+	end
+	local evicted: { [string]: boolean } = {}
+	for key, entry in pairs(cache) do
+		if type(entry) == "table" and paths_overlap(entry.root, norm) then
+			evicted[key] = true
+		end
+	end
+	for key in pairs(evicted) do
+		cache[key] = nil
+	end
+	local order = state.root_cache_order
+	if order and next(evicted) ~= nil then
+		for i = #order, 1, -1 do
+			if evicted[order[i]] then
+				table.remove(order, i)
 			end
 		end
 	end
@@ -2443,6 +2580,7 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?, 
 		local selected_changed = if is_silent then invalidate_changed_previews(state, old_snap, snap) else false
 
 		state.snapshot = snap
+		state.snap_ver = (state.snap_ver or 0) + 1
 		state.snapshot_sig = new_sig
 		if snap.root ~= "" then
 			state.root = snap.root
@@ -2450,6 +2588,21 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?, 
 		local _, resolved = resolve_drill_node(snap, state.drill_path)
 		state.drill_path = resolved
 		state.scan_error = nil
+
+		if not is_silent and state.last_created ~= nil then
+			local pending = state.last_created
+			state.last_created = nil
+			if same_root(pending.root, state.root) then
+				local exists_in_snap = if pending.is_dir
+					then (snap.nodes[pending.path] ~= nil)
+					else (find_file(snap, pending.path) ~= nil)
+				if not exists_in_snap then
+					local reason = if snap.truncated then "hidden by scan cap or .gitignore" else "hidden by .gitignore"
+					local kind_lbl = pending.is_dir and "Folder" or "File"
+					cx:toast("info", kind_lbl .. " hidden after rescan", basename_of(pending.path) .. " (" .. reason .. ")")
+				end
+			end
+		end
 
 		if state.selected_path and not find_file(snap, state.selected_path) then
 			clear_selection(state)
@@ -2612,6 +2765,708 @@ local function remap_manual_orders(
 	return out, changed
 end
 
+local function is_allowed_hidden_file(name: string): boolean
+	local lower = name:lower()
+	if ALLOWED_HIDDEN_FILES[lower] then
+		return true
+	end
+	return lower:sub(1, 9) == ".eslintrc" or lower:sub(1, 11) == ".prettierrc"
+end
+
+local function classify_file_name(name: string): (string, string)
+	local lower = name:lower()
+	if lower == "dockerfile" or lower:sub(1, 11) == "dockerfile." then
+		return "dockerfile", "config"
+	end
+	if lower == "makefile" or lower == "gnumakefile" then
+		return "makefile", "config"
+	end
+	if lower == ".gitignore" then
+		return "gitignore", "config"
+	end
+	if lower == ".editorconfig" then
+		return "editorconfig", "config"
+	end
+	if lower == ".npmrc" then
+		return "npmrc", "config"
+	end
+	if lower == ".env" or lower:sub(1, 5) == ".env." then
+		return "env", "config"
+	end
+	local dot = lower:match("^.*()%.[^.]+$")
+	local ext = if dot and dot > 1 then lower:sub(dot + 1) else ""
+	if ext == "" and (lower:sub(1, 9) == ".eslintrc" or lower:sub(1, 11) == ".prettierrc") then
+		return "", "config"
+	end
+	return ext, KIND_BY_EXT[ext] or "other"
+end
+
+local function is_hidden_by_active_filter(state: any, created_path: string, is_dir: boolean): boolean
+	if not is_filtered_mode(state) then
+		return false
+	end
+	local tokens: { string } = {}
+	for tok in trim(state.query):lower():gmatch("%S+") do
+		tokens[#tokens + 1] = tok
+	end
+	if is_dir then
+		if state.git_only == true then
+			return true
+		end
+		if #tokens > 0 then
+			local path_lower = created_path:lower()
+			local name_lower = basename_of(created_path):lower()
+			local hay = path_lower .. " " .. name_lower
+			local name_hit = false
+			for _, tok in ipairs(tokens) do
+				if not hay:find(tok, 1, true) then
+					return true
+				end
+				if not name_hit and token_matches_name(name_lower, path_lower, tok) then
+					name_hit = true
+				end
+			end
+			if not name_hit then
+				return true
+			end
+		end
+		return false
+	end
+
+	local has_git = state.snapshot ~= nil and state.snapshot.isGitRepo == true
+	if state.git_only == true and not has_git then
+		return true
+	end
+	if #tokens > 0 then
+		local name = basename_of(created_path)
+		local ext = classify_file_name(name)
+		local path_lower = created_path:lower()
+		local name_ext_lower = (name .. " " .. ext):lower()
+		local hay = path_lower .. " " .. name_ext_lower
+		local name_hit = false
+		for _, tok in ipairs(tokens) do
+			if not hay:find(tok, 1, true) then
+				return true
+			end
+			if not name_hit and token_matches_name(name_ext_lower, path_lower, tok) then
+				name_hit = true
+			end
+		end
+		if not name_hit then
+			return true
+		end
+	end
+	return false
+end
+
+local function reveal_target_dir(state: any, target_dir: string)
+	local dir = target_dir or ""
+	local expanded_changed = false
+	local collapse_changed = false
+
+	if dir == "" or dir == (state.drill_path or "") then
+		local ckey = "__current__:" .. dir
+		if state.expanded_cards[ckey] ~= true then
+			state.expanded_cards[ckey] = true
+			expanded_changed = true
+		end
+		if state.card_overrides and state.card_overrides[ckey] == true then
+			state.card_overrides[ckey] = false
+			collapse_changed = true
+		end
+	end
+
+	if dir ~= "" then
+		if state.expanded_cards[dir] ~= true then
+			state.expanded_cards[dir] = true
+			expanded_changed = true
+		end
+		if state.card_overrides and (state.card_overrides[dir] == true or state.compact_cards == true) then
+			if state.card_overrides[dir] ~= false then
+				state.card_overrides[dir] = false
+				collapse_changed = true
+			end
+		end
+	end
+
+	if expanded_changed then
+		state.expanded_ver = (state.expanded_ver or 0) + 1
+	end
+	if collapse_changed then
+		state.collapse_ver = (state.collapse_ver or 0) + 1
+	end
+end
+
+local function recompute_ancestor_depths(snap: Snapshot, start_rel: string?)
+	local cur = start_rel
+	local guard = 0
+	while cur ~= nil and guard < 128 do
+		local node = snap.nodes[cur]
+		if not node then break end
+		local max_depth = 1
+		for _, cp in ipairs(node.childPaths) do
+			local child = snap.nodes[cp]
+			if child and (child.depth + 1) > max_depth then
+				max_depth = child.depth + 1
+			end
+		end
+		node.depth = max_depth
+		cur = node.parent
+		guard += 1
+	end
+end
+
+local function apply_ancestor_delta(
+	snap: Snapshot,
+	start_rel: string?,
+	files_delta: number,
+	dirty_delta: number,
+	bytes_delta: number,
+	comp_delta: { [string]: number }?,
+	mtime_ms: number?
+)
+	local touched: { [string]: boolean } = {}
+	local cur = start_rel
+	local guard = 0
+	while cur ~= nil and guard < 128 do
+		local node = snap.nodes[cur]
+		if not node then break end
+		node.totalFiles = math.max(0, (node.totalFiles or 0) + files_delta)
+		node.dirtyCount = math.max(0, (node.dirtyCount or 0) + dirty_delta)
+		node.totalBytes = math.max(0, (node.totalBytes or 0) + bytes_delta)
+		if mtime_ms ~= nil and mtime_ms > (node.latestMtimeMs or 0) then
+			node.latestMtimeMs = mtime_ms
+		end
+		if comp_delta ~= nil then
+			if not node.composition then
+				node.composition = { code = 0, doc = 0, media = 0, config = 0, other = 0 }
+			end
+			for _, k in ipairs(KIND_ORDER) do
+				local d = comp_delta[k]
+				if d and d ~= 0 then
+					node.composition[k] = math.max(0, (node.composition[k] or 0) + d)
+				end
+			end
+		end
+		touched[cur] = true
+		cur = node.parent
+		guard += 1
+	end
+	if next(touched) ~= nil then
+		for _, d in ipairs(snap.dirs) do
+			if touched[d.path] then
+				local n = snap.nodes[d.path]
+				if n then
+					d.totalFiles = n.totalFiles
+					d.dirtyCount = n.dirtyCount
+				end
+			end
+		end
+	end
+	local root_node = snap.nodes[""]
+	if root_node then
+		snap.totalFiles = root_node.totalFiles
+		snap.totalDirty = root_node.dirtyCount
+	end
+end
+
+local function optimistic_add_dir(state: any, _rel_dir: string, created_path: string)
+	local snap: Snapshot? = state.snapshot
+	if snap == nil or created_path == "" then
+		return
+	end
+	local parent_rel = parent_dir(created_path)
+	local parent = snap.nodes[parent_rel]
+	if parent == nil or snap.nodes[created_path] ~= nil then
+		return
+	end
+	local now_ms = tern.now()
+	local name = basename_of(created_path)
+	local new_node: DirNode = {
+		path = created_path,
+		name = name,
+		parent = parent_rel,
+		childPaths = {},
+		files = {},
+		directCount = 0,
+		totalFiles = 0,
+		totalBytes = 0,
+		latestMtimeMs = now_ms,
+		birthtimeMs = now_ms,
+		dirtyCount = 0,
+		depth = 1,
+		composition = { code = 0, doc = 0, media = 0, config = 0, other = 0 },
+	}
+	snap.nodes[created_path] = new_node
+	parent.childPaths[#parent.childPaths + 1] = created_path
+	snap.dirs[#snap.dirs + 1] = {
+		path = created_path,
+		name = name,
+		totalFiles = 0,
+		dirtyCount = 0,
+	}
+	snap.totalDirs = (snap.totalDirs or 0) + 1
+	recompute_ancestor_depths(snap, parent_rel)
+	apply_ancestor_delta(snap, parent_rel, 0, 0, 0, nil, now_ms)
+	state.snap_ver = (state.snap_ver or 0) + 1
+	state.snapshot_sig = ""
+end
+
+local function optimistic_add_file(state: any, created_path: string)
+	local snap: Snapshot? = state.snapshot
+	if snap == nil or created_path == "" then
+		return
+	end
+	local parent_rel = parent_dir(created_path)
+	local parent = snap.nodes[parent_rel]
+	if parent == nil then
+		return
+	end
+	for _, f in ipairs(parent.files) do
+		if f.path == created_path then
+			return
+		end
+	end
+	local name = basename_of(created_path)
+	local ext, kind = classify_file_name(name)
+	local now_ms = tern.now()
+	local git_status: string? = if snap.isGitRepo then "U" else nil
+	local entry: FileEntry = {
+		path = created_path,
+		dir = parent_rel,
+		name = name,
+		ext = ext,
+		kind = kind,
+		size = 0,
+		mtimeMs = now_ms,
+		birthtimeMs = now_ms,
+		git = git_status,
+	}
+	parent.files[#parent.files + 1] = entry
+	parent.directCount = #parent.files
+	local comp_delta: { [string]: number } = { [kind] = 1 }
+	apply_ancestor_delta(snap, parent_rel, 1, git_status ~= nil and 1 or 0, 0, comp_delta, now_ms)
+	state.snap_ver = (state.snap_ver or 0) + 1
+	state.snapshot_sig = ""
+end
+
+local function optimistic_remove_entry(state: any, target_path: string)
+	local snap: Snapshot? = state.snapshot
+	if snap == nil or target_path == "" then
+		return
+	end
+	local parent_rel = parent_dir(target_path)
+	local parent = snap.nodes[parent_rel]
+	local target_node = snap.nodes[target_path]
+
+	if target_node ~= nil then
+		local files_delta = -(target_node.totalFiles or 0)
+		local dirty_delta = -(target_node.dirtyCount or 0)
+		local bytes_delta = -(target_node.totalBytes or 0)
+		local comp_delta: { [string]: number } = {}
+		if target_node.composition then
+			for _, k in ipairs(KIND_ORDER) do
+				local c = target_node.composition[k]
+				if c and c ~= 0 then
+					comp_delta[k] = -c
+				end
+			end
+		end
+		if parent ~= nil then
+			for i = #parent.childPaths, 1, -1 do
+				if parent.childPaths[i] == target_path then
+					table.remove(parent.childPaths, i)
+					break
+				end
+			end
+		end
+		local prefix = target_path .. "/"
+		local to_remove: { string } = {}
+		for k in pairs(snap.nodes) do
+			if k == target_path or k:sub(1, #prefix) == prefix then
+				to_remove[#to_remove + 1] = k
+			end
+		end
+		for _, k in ipairs(to_remove) do
+			snap.nodes[k] = nil
+		end
+		for i = #snap.dirs, 1, -1 do
+			local dp = snap.dirs[i].path
+			if dp == target_path or dp:sub(1, #prefix) == prefix then
+				table.remove(snap.dirs, i)
+			end
+		end
+		snap.totalDirs = math.max(1, (snap.totalDirs or 1) - #to_remove)
+		if parent ~= nil then
+			recompute_ancestor_depths(snap, parent_rel)
+			apply_ancestor_delta(snap, parent_rel, files_delta, dirty_delta, bytes_delta, comp_delta, nil)
+		end
+		state.snap_ver = (state.snap_ver or 0) + 1
+		state.snapshot_sig = ""
+		return
+	end
+
+	if parent == nil then
+		return
+	end
+	local removed_idx: number? = nil
+	for i, f in ipairs(parent.files) do
+		if f.path == target_path then
+			removed_idx = i
+			break
+		end
+	end
+	if removed_idx == nil then
+		return
+	end
+	local removed = table.remove(parent.files, removed_idx) :: FileEntry
+	parent.directCount = #parent.files
+	local k = KIND_LABEL[removed.kind] and removed.kind or "other"
+	apply_ancestor_delta(
+		snap,
+		parent_rel,
+		-1,
+		removed.git ~= nil and -1 or 0,
+		-(removed.size or 0),
+		{ [k] = -1 },
+		nil
+	)
+	state.snap_ver = (state.snap_ver or 0) + 1
+	state.snapshot_sig = ""
+end
+
+local function rekey_subtree(snap: Snapshot, old_path: string, new_path: string, new_parent_rel: string)
+	local prefix = old_path .. "/"
+	local moved_keys: { string } = {}
+	for k in pairs(snap.nodes) do
+		if k == old_path or k:sub(1, #prefix) == prefix then
+			moved_keys[#moved_keys + 1] = k
+		end
+	end
+	local rekeyed: { [string]: DirNode } = {}
+	for _, k in ipairs(moved_keys) do
+		local n = snap.nodes[k]
+		snap.nodes[k] = nil
+		local next_path = remap_path_prefix(n.path, old_path, new_path) or n.path
+		n.path = next_path
+		n.name = basename_of(next_path)
+		if k == old_path then
+			n.parent = new_parent_rel
+		elseif n.parent ~= nil then
+			n.parent = remap_path_prefix(n.parent, old_path, new_path) or n.parent
+		end
+		for i, cp in ipairs(n.childPaths) do
+			n.childPaths[i] = remap_path_prefix(cp, old_path, new_path) or cp
+		end
+		for _, f in ipairs(n.files) do
+			f.path = remap_path_prefix(f.path, old_path, new_path) or f.path
+			f.dir = remap_path_prefix(f.dir, old_path, new_path) or f.dir
+		end
+		rekeyed[next_path] = n
+	end
+	for nk, n in pairs(rekeyed) do
+		snap.nodes[nk] = n
+	end
+	for _, d in ipairs(snap.dirs) do
+		if d.path == old_path or d.path:sub(1, #prefix) == prefix then
+			local next_p = remap_path_prefix(d.path, old_path, new_path) or d.path
+			d.path = next_p
+			d.name = basename_of(next_p)
+		end
+	end
+end
+
+local function optimistic_rename_entry(state: any, old_path: string, new_path: string, is_dir: boolean)
+	local snap: Snapshot? = state.snapshot
+	if snap == nil or old_path == "" or new_path == "" or old_path == new_path then
+		return
+	end
+	local parent_rel = parent_dir(old_path)
+	local parent = snap.nodes[parent_rel]
+	if is_dir or snap.nodes[old_path] ~= nil then
+		if snap.nodes[old_path] == nil then
+			return
+		end
+		if parent ~= nil then
+			for i, cp in ipairs(parent.childPaths) do
+				if cp == old_path then
+					parent.childPaths[i] = new_path
+					break
+				end
+			end
+		end
+		rekey_subtree(snap, old_path, new_path, parent_rel)
+		state.snap_ver = (state.snap_ver or 0) + 1
+		state.snapshot_sig = ""
+		return
+	end
+	if parent == nil then
+		return
+	end
+	for _, f in ipairs(parent.files) do
+		if f.path == old_path then
+			local old_kind = KIND_LABEL[f.kind] and f.kind or "other"
+			local new_name = basename_of(new_path)
+			local new_ext, new_kind = classify_file_name(new_name)
+			f.path = new_path
+			f.name = new_name
+			f.ext = new_ext
+			f.kind = new_kind
+			if old_kind ~= new_kind then
+				apply_ancestor_delta(snap, parent_rel, 0, 0, 0, { [old_kind] = -1, [new_kind] = 1 }, nil)
+			end
+			state.snap_ver = (state.snap_ver or 0) + 1
+			state.snapshot_sig = ""
+			return
+		end
+	end
+end
+
+local function optimistic_move_entry(state: any, old_path: string, new_path: string, is_dir: boolean)
+	local snap: Snapshot? = state.snapshot
+	if snap == nil or old_path == "" or new_path == "" or old_path == new_path then
+		return
+	end
+	local old_parent_rel = parent_dir(old_path)
+	local new_parent_rel = parent_dir(new_path)
+	if old_parent_rel == new_parent_rel then
+		optimistic_rename_entry(state, old_path, new_path, is_dir)
+		return
+	end
+	local old_parent = snap.nodes[old_parent_rel]
+	local new_parent = snap.nodes[new_parent_rel]
+	if old_parent == nil or new_parent == nil then
+		return
+	end
+
+	if is_dir or snap.nodes[old_path] ~= nil then
+		local target_node = snap.nodes[old_path]
+		if target_node == nil then
+			return
+		end
+		if new_parent_rel == old_path or new_parent_rel:sub(1, #old_path + 1) == old_path .. "/" then
+			return
+		end
+		local files_n = target_node.totalFiles or 0
+		local dirty_n = target_node.dirtyCount or 0
+		local bytes_n = target_node.totalBytes or 0
+		local mtime_ms = target_node.latestMtimeMs
+		local add_comp: { [string]: number } = {}
+		local sub_comp: { [string]: number } = {}
+		if target_node.composition then
+			for _, k in ipairs(KIND_ORDER) do
+				local c = target_node.composition[k]
+				if c and c ~= 0 then
+					add_comp[k] = c
+					sub_comp[k] = -c
+				end
+			end
+		end
+		for i = #old_parent.childPaths, 1, -1 do
+			if old_parent.childPaths[i] == old_path then
+				table.remove(old_parent.childPaths, i)
+				break
+			end
+		end
+		rekey_subtree(snap, old_path, new_path, new_parent_rel)
+		new_parent.childPaths[#new_parent.childPaths + 1] = new_path
+		apply_ancestor_delta(snap, old_parent_rel, -files_n, -dirty_n, -bytes_n, sub_comp, nil)
+		apply_ancestor_delta(snap, new_parent_rel, files_n, dirty_n, bytes_n, add_comp, mtime_ms)
+		recompute_ancestor_depths(snap, old_parent_rel)
+		recompute_ancestor_depths(snap, new_parent_rel)
+		state.snap_ver = (state.snap_ver or 0) + 1
+		state.snapshot_sig = ""
+		return
+	end
+
+	local moved_idx: number? = nil
+	for i, f in ipairs(old_parent.files) do
+		if f.path == old_path then
+			moved_idx = i
+			break
+		end
+	end
+	if moved_idx == nil then
+		return
+	end
+	local moved = table.remove(old_parent.files, moved_idx) :: FileEntry
+	old_parent.directCount = #old_parent.files
+	moved.path = new_path
+	moved.dir = new_parent_rel
+	moved.name = basename_of(new_path)
+	new_parent.files[#new_parent.files + 1] = moved
+	new_parent.directCount = #new_parent.files
+	local k = KIND_LABEL[moved.kind] and moved.kind or "other"
+	local d_dirty = moved.git ~= nil and 1 or 0
+	local sz = moved.size or 0
+	apply_ancestor_delta(snap, old_parent_rel, -1, -d_dirty, -sz, { [k] = -1 }, nil)
+	apply_ancestor_delta(snap, new_parent_rel, 1, d_dirty, sz, { [k] = 1 }, moved.mtimeMs)
+	state.snap_ver = (state.snap_ver or 0) + 1
+	state.snapshot_sig = ""
+end
+
+local function optimistic_copy_entry(state: any, src_path: string, new_path: string, is_dir: boolean)
+	local snap: Snapshot? = state.snapshot
+	if snap == nil or src_path == "" or new_path == "" then
+		return
+	end
+	local new_parent_rel = parent_dir(new_path)
+	local new_parent = snap.nodes[new_parent_rel]
+	if new_parent == nil then
+		return
+	end
+	local now_ms = tern.now()
+
+	if is_dir or snap.nodes[src_path] ~= nil then
+		local src_root = snap.nodes[src_path]
+		if src_root == nil or snap.nodes[new_path] ~= nil then
+			return
+		end
+		local added_dirs = 0
+		local function clone_node(orig: DirNode, dst_path: string, dst_parent: string): DirNode
+			local cloned_files: { FileEntry } = {}
+			local comp: { [string]: number } = { code = 0, doc = 0, media = 0, config = 0, other = 0 }
+			local total_files = 0
+			local dirty_count = 0
+			local total_bytes = 0
+			for _, f in ipairs(orig.files) do
+				local c_git: string? = if snap.isGitRepo then "U" else nil
+				local c_path = dst_path .. "/" .. f.name
+				cloned_files[#cloned_files + 1] = {
+					path = c_path,
+					dir = dst_path,
+					name = f.name,
+					ext = f.ext,
+					kind = f.kind,
+					size = f.size or 0,
+					mtimeMs = now_ms,
+					birthtimeMs = now_ms,
+					git = c_git,
+				}
+				total_files += 1
+				if c_git ~= nil then
+					dirty_count += 1
+				end
+				total_bytes += (f.size or 0)
+				local k = KIND_LABEL[f.kind] and f.kind or "other"
+				comp[k] += 1
+			end
+
+			local cloned_child_paths: { string } = {}
+			local max_depth = 1
+			for _, cp in ipairs(orig.childPaths) do
+				local orig_child = snap.nodes[cp]
+				if orig_child then
+					local dst_child_path = dst_path .. "/" .. orig_child.name
+					local cloned_child = clone_node(orig_child, dst_child_path, dst_path)
+					cloned_child_paths[#cloned_child_paths + 1] = dst_child_path
+					total_files += cloned_child.totalFiles
+					dirty_count += cloned_child.dirtyCount
+					total_bytes += (cloned_child.totalBytes or 0)
+					if (cloned_child.depth + 1) > max_depth then
+						max_depth = cloned_child.depth + 1
+					end
+					for _, k in ipairs(KIND_ORDER) do
+						comp[k] += (cloned_child.composition[k] or 0)
+					end
+				end
+			end
+
+			local cloned: DirNode = {
+				path = dst_path,
+				name = basename_of(dst_path),
+				parent = dst_parent,
+				childPaths = cloned_child_paths,
+				files = cloned_files,
+				directCount = #cloned_files,
+				totalFiles = total_files,
+				totalBytes = total_bytes,
+				latestMtimeMs = now_ms,
+				birthtimeMs = now_ms,
+				dirtyCount = dirty_count,
+				depth = max_depth,
+				composition = comp,
+			}
+			snap.nodes[dst_path] = cloned
+			snap.dirs[#snap.dirs + 1] = {
+				path = dst_path,
+				name = cloned.name,
+				totalFiles = total_files,
+				dirtyCount = dirty_count,
+			}
+			added_dirs += 1
+			return cloned
+		end
+
+		local cloned_root = clone_node(src_root, new_path, new_parent_rel)
+		new_parent.childPaths[#new_parent.childPaths + 1] = new_path
+		snap.totalDirs = (snap.totalDirs or 0) + added_dirs
+		recompute_ancestor_depths(snap, new_parent_rel)
+		apply_ancestor_delta(
+			snap,
+			new_parent_rel,
+			cloned_root.totalFiles,
+			cloned_root.dirtyCount,
+			cloned_root.totalBytes or 0,
+			cloned_root.composition,
+			now_ms
+		)
+		state.snap_ver = (state.snap_ver or 0) + 1
+		state.snapshot_sig = ""
+		return
+	end
+
+	local src_file = find_file(snap, src_path)
+	if src_file == nil then
+		return
+	end
+	for _, f in ipairs(new_parent.files) do
+		if f.path == new_path then
+			return
+		end
+	end
+	local name = basename_of(new_path)
+	local ext, kind = classify_file_name(name)
+	local git_status: string? = if snap.isGitRepo then "U" else nil
+	local entry: FileEntry = {
+		path = new_path,
+		dir = new_parent_rel,
+		name = name,
+		ext = ext,
+		kind = kind,
+		size = src_file.size or 0,
+		mtimeMs = now_ms,
+		birthtimeMs = now_ms,
+		git = git_status,
+	}
+	new_parent.files[#new_parent.files + 1] = entry
+	new_parent.directCount = #new_parent.files
+	apply_ancestor_delta(
+		snap,
+		new_parent_rel,
+		1,
+		git_status ~= nil and 1 or 0,
+		entry.size,
+		{ [kind] = 1 },
+		now_ms
+	)
+	state.snap_ver = (state.snap_ver or 0) + 1
+	state.snapshot_sig = ""
+end
+
+local function notify_sibling_panes_mutated(source_state: any, mutated_root: string)
+	for other_state in pairs(mounted_states) do
+		if other_state ~= source_state then
+			invalidate_related_root_caches(other_state, mutated_root)
+			local other_cx = other_state._cx
+			if other_cx ~= nil and pane_alive(other_cx.pane) and paths_overlap(other_state.root, mutated_root) then
+				clear_preview_cache(other_state)
+				trigger_scan(other_state, other_cx, false, true)
+			end
+		end
+	end
+end
+
 local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_name: string)
 	local clean_name = trim(new_name)
 	if rel_path == "" or clean_name == "" or clean_name == basename_of(rel_path) then
@@ -2638,12 +3493,14 @@ local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_nam
 
 			local old_path = type(parsed.oldPath) == "string" and parsed.oldPath or rel_path
 			local new_path = type(parsed.newPath) == "string" and parsed.newPath or rel_path
-			cache_delete_root(state, root, false)
-			cache_delete_root(state, root, true)
+			local is_dir = parsed.isDir == true
+			invalidate_related_root_caches(state, root)
+			notify_sibling_panes_mutated(state, root)
 			if same_root(state.root, root) then
 				clear_preview_cache(state)
 				stop_preview(state)
 				state.preview_seq += 1
+				optimistic_rename_entry(state, old_path, new_path, is_dir)
 				state.drill_path = remap_path_prefix(state.drill_path, old_path, new_path) or ""
 				state.selected_path = remap_path_prefix(state.selected_path, old_path, new_path)
 				if state.clipboard ~= nil and same_root(state.clipboard.root, root) then
@@ -2727,10 +3584,11 @@ local function execute_delete(state: any, cx: BlockCx)
 			if state.delete_seq == seq and state.modal and state.modal.target_path == target_path then
 				state.modal = nil
 			end
-			cache_delete_root(state, root, false)
-			cache_delete_root(state, root, true)
+			invalidate_related_root_caches(state, root)
+			notify_sibling_panes_mutated(state, root)
 			if same_root(state.root, root) then
 				clear_preview_cache(state)
+				optimistic_remove_entry(state, target_path)
 				local deleted_prefix = target_path .. "/"
 				if state.clipboard ~= nil and same_root(state.clipboard.root, root) then
 					local cpath = state.clipboard.rel_path
@@ -2780,19 +3638,48 @@ local function execute_create_entry(state: any, cx: BlockCx, rel_dir: string, na
 
 			local created_path = type(parsed.path) == "string" and parsed.path
 				or (rel_dir ~= "" and (rel_dir .. "/" .. clean_name) or clean_name)
-			cache_delete_root(state, root, false)
-			cache_delete_root(state, root, true)
+			local created_name = basename_of(created_path)
+			invalidate_related_root_caches(state, root)
+			notify_sibling_panes_mutated(state, root)
+
+			local kind_lbl = is_dir and "Folder" or "File"
+			local toast_title = kind_lbl .. " created"
+
 			if same_root(state.root, root) then
 				clear_preview_cache(state)
-				if not is_dir then
-					state.selected_path = created_path
-					state.preview = nil
-					state.preview_error = nil
+				local ignored_default = (is_dir and DEFAULT_IGNORED_DIR_NAMES[created_name] == true)
+					or (not is_dir and created_name == ".DS_Store")
+				local hidden_by_toggle = created_name:sub(1, 1) == "."
+					and not state.show_hidden
+					and (is_dir or not is_allowed_hidden_file(created_name))
+
+				if ignored_default then
+					toast_title = kind_lbl .. " created (ignored by default rules)"
+				elseif hidden_by_toggle then
+					toast_title = kind_lbl .. " created (hidden by Show hidden files)"
+				else
+					if is_dir then
+						optimistic_add_dir(state, rel_dir, created_path)
+					else
+						optimistic_add_file(state, created_path)
+						state.selected_path = created_path
+						state.preview = nil
+						state.preview_error = nil
+					end
+					reveal_target_dir(state, rel_dir)
+					state.last_created = {
+						path = created_path,
+						is_dir = is_dir,
+						root = root,
+					}
+					if is_hidden_by_active_filter(state, created_path, is_dir) then
+						toast_title = kind_lbl .. " created (hidden by active filter)"
+					end
 				end
 				trigger_scan(state, cx, not is_dir)
 			end
 
-			cx:toast("success", is_dir and "Folder created" or "File created", basename_of(created_path))
+			cx:toast("success", toast_title, created_name)
 			cx:render()
 		end
 	)
@@ -2855,8 +3742,11 @@ local function execute_paste_item(state: any, cx: BlockCx, dest_dir: string)
 			end
 
 			local dest_label = dest_dir ~= "" and dest_dir or basename_of(root)
-			cache_delete_root(state, root, false)
-			cache_delete_root(state, root, true)
+			if type(parsed.isDir) == "boolean" then
+				is_dir = parsed.isDir
+			end
+			invalidate_related_root_caches(state, root)
+			notify_sibling_panes_mutated(state, root)
 
 			if op == "cut" then
 				local old_path = type(parsed.oldPath) == "string" and parsed.oldPath or src_path
@@ -2877,6 +3767,8 @@ local function execute_paste_item(state: any, cx: BlockCx, dest_dir: string)
 					clear_preview_cache(state)
 					stop_preview(state)
 					state.preview_seq += 1
+					optimistic_move_entry(state, old_path, new_path, is_dir)
+					reveal_target_dir(state, dest_dir)
 					state.drill_path = remap_path_prefix(state.drill_path, old_path, new_path) or ""
 					state.selected_path = remap_path_prefix(state.selected_path, old_path, new_path)
 					if state.preview and (state.preview.path == old_path or state.preview.path:sub(1, #old_path + 1) == old_path .. "/") then
@@ -2897,6 +3789,9 @@ local function execute_paste_item(state: any, cx: BlockCx, dest_dir: string)
 				local new_path = type(parsed.newPath) == "string" and parsed.newPath
 					or (dest_dir ~= "" and (dest_dir .. "/" .. basename_of(src_path)) or basename_of(src_path))
 				if same_root(state.root, root) then
+					clear_preview_cache(state)
+					optimistic_copy_entry(state, src_path, new_path, is_dir)
+					reveal_target_dir(state, dest_dir)
 					trigger_scan(state, cx, false)
 				end
 				cx:toast("success", "Copied", basename_of(new_path) .. " → " .. dest_label)
@@ -4499,6 +5394,7 @@ end
 
 local function cleanup_state(state: any)
 	mounted_states[state] = nil
+	state._cx = nil
 	cancel_wide_settle(state)
 	stop_scan(state)
 	stop_preview(state)
@@ -4679,6 +5575,7 @@ local function switch_to_root(state: any, cx: BlockCx, target: string, reset_git
 	clear_selection(state)
 	clear_preview_cache(state)
 	state.clipboard = nil
+	state.last_created = nil
 	state.root = target
 	state.drill_path = ""
 	state.query = ""
@@ -4696,12 +5593,14 @@ local function switch_to_root(state: any, cx: BlockCx, target: string, reset_git
 		end
 		state.root = cached.root
 		state.snapshot = cached.snapshot
+		state.snap_ver = (state.snap_ver or 0) + 1
 		state.snapshot_sig = cached.snapshot_sig
 		state.scan_error = nil
 		ensure_selection_for_view(state, cx, nil, true)
 		trigger_scan(state, cx, false, true)
 	else
 		state.snapshot = nil
+		state.snap_ver = (state.snap_ver or 0) + 1
 		state.snapshot_sig = ""
 		state.last_scan_at = 0
 		trigger_scan(state, cx, false, false)
@@ -4870,7 +5769,10 @@ local block_def: BlockDef<any> = {
 			root_cache = {} :: { [string]: CachedRootEntry },
 			root_cache_order = {} :: { string },
 			snapshot = nil,
+			snap_ver = 0,
 			snapshot_sig = "",
+			last_created = nil,
+			_cx = cx,
 			scan_mode = "idle",
 			last_scan_at = 0,
 			pending_silent_scan = false,
@@ -4948,6 +5850,7 @@ local block_def: BlockDef<any> = {
 	end,
 
 	resize = function(state, cols, _rows, cx)
+		state._cx = cx
 		local target_wide = cols >= WIDE_COLS
 		state.last_wide = target_wide
 		if target_wide == state.layout_wide then
@@ -4970,6 +5873,7 @@ local block_def: BlockDef<any> = {
 	end,
 
 	key = function(state, k, cx)
+		state._cx = cx
 		if state.modal then
 			if k.name == "escape" then
 				if not state.modal.busy then
@@ -5080,6 +5984,7 @@ local block_def: BlockDef<any> = {
 	end,
 
 	event = function(state, ev, cx)
+		state._cx = cx
 		local function blur_search()
 			if state.search_focused then
 				state.search_focused = false
