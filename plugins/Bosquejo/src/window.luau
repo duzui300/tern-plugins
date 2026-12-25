@@ -379,6 +379,29 @@ local function basename_of(p: string?): string
 	return base or norm
 end
 
+local function fav_label_key(label: string): string
+	if tern.runtime.os == "windows" then
+		return label:lower()
+	end
+	return label
+end
+
+local function parent_segment_of(p: string): string
+	local norm = normalize_fav_path(p)
+	if norm == "" or norm == "/" or norm:match("^[A-Za-z]:/$") then
+		return ""
+	end
+	local parent = norm:match("^(.*)/[^/]+$")
+	if parent == nil or parent == "" then
+		return ""
+	end
+	if parent:match("^[A-Za-z]:$") then
+		return parent
+	end
+	local seg = parent:match("([^/]+)$")
+	return seg or ""
+end
+
 local function compact_path(p: string?): string
 	local norm = normalize_fav_path(p)
 	if norm == "" or #norm <= 56 then
@@ -1321,7 +1344,7 @@ tern.chrome.widget("places", {
 			rows[#rows + 1] = {
 				id = "current",
 				label = "Current",
-				text = clamp_text(cur_base, 120),
+				text = clamp_text(cur_base, 18),
 				actions = {
 					{
 						id = if cur_is_fav then "unfavorite" else "favorite",
@@ -1353,16 +1376,29 @@ tern.chrome.widget("places", {
 				tone = "muted",
 			}
 		else
+			local label_counts: { [string]: number } = {}
+			for _, fav in ipairs(favorites_cache) do
+				local k = fav_label_key(fav_display_label(fav))
+				label_counts[k] = (label_counts[k] or 0) + 1
+			end
 			local cap = math.min(count, MAX_WIDGET_FAVORITES)
 			for i = 1, cap do
 				local fav = favorites_cache[i]
-				local row_text = clamp_text(compact_path(fav.path), 140)
+				local base_label = fav_display_label(fav)
+				local display = base_label
+				local has_alias = type(fav.label) == "string" and trim(fav.label) ~= ""
+				if not has_alias and (label_counts[fav_label_key(base_label)] or 0) > 1 then
+					local parent = parent_segment_of(fav.path)
+					if parent ~= "" then
+						display = parent .. "/" .. base_label
+					end
+				end
+				local row_text = clamp_text(display, 18)
 				if row_text == "" then
-					row_text = clamp_text(fav.path, 140)
+					row_text = clamp_text(fav.path, 18)
 				end
 				rows[#rows + 1] = {
 					id = "fav:" .. tostring(i),
-					label = clamp_text(fav_display_label(fav), 80),
 					text = row_text,
 					tone = if cur_dir ~= "" and same_fav_path(fav.path, cur_dir) then "accent" else nil,
 					actions = {
@@ -1383,7 +1419,8 @@ tern.chrome.widget("places", {
 
 		rows[#rows + 1] = {
 			id = "manage",
-			text = "Manage favorite folders",
+			text = "Add, alias, reorder",
+			tone = "muted",
 			actions = {
 				{ id = "open-manage", label = "Manage…" },
 			},
