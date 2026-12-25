@@ -131,6 +131,19 @@ local function trim(text: string?): string
 	return (text:match("^%s*(.-)%s*$")) or ""
 end
 
+local function validate_entry_name(name: string): string?
+	if name == "" then
+		return "Name cannot be empty."
+	end
+	if name == "." or name == ".." or name:lower() == ".git" then
+		return "Name cannot be '.', '..', or '.git'."
+	end
+	if name:find("[/\\]") ~= nil then
+		return "Name cannot contain path separators."
+	end
+	return nil
+end
+
 local function dirname(path: string): string
 	if path == "" then
 		return ""
@@ -592,6 +605,52 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				new_name = trimmed,
 			}))
 			send_block_action(cx2, pane_id, "apply-rename", encoded)
+		end)
+	elseif op == "prompt_create_file" then
+		local dir = if type(data.dir) == "string" then data.dir else ""
+		cx:prompt({
+			value = "",
+			placeholder = "New file name…",
+			icon = "file-plus",
+			action = "Create",
+		}):next(function(val: string?, _err: string?, cx2: WindowCx?)
+			if val == nil or cx2 == nil then
+				return
+			end
+			local trimmed = trim(val)
+			local err_msg = validate_entry_name(trimmed)
+			if err_msg ~= nil then
+				cx2:toast("error", "Invalid name", err_msg)
+				return
+			end
+			local encoded = b64url_encode(tern.json.encode({
+				dir = dir,
+				name = trimmed,
+			}))
+			send_block_action(cx2, pane_id, "apply-create-file", encoded)
+		end)
+	elseif op == "prompt_create_dir" then
+		local dir = if type(data.dir) == "string" then data.dir else ""
+		cx:prompt({
+			value = "",
+			placeholder = "New folder name…",
+			icon = "folder-plus",
+			action = "Create",
+		}):next(function(val: string?, _err: string?, cx2: WindowCx?)
+			if val == nil or cx2 == nil then
+				return
+			end
+			local trimmed = trim(val)
+			local err_msg = validate_entry_name(trimmed)
+			if err_msg ~= nil then
+				cx2:toast("error", "Invalid name", err_msg)
+				return
+			end
+			local encoded = b64url_encode(tern.json.encode({
+				dir = dir,
+				name = trimmed,
+			}))
+			send_block_action(cx2, pane_id, "apply-create-dir", encoded)
 		end)
 	elseif op == "pick_folder" then
 		local dirs = if type(data.dirs) == "table" then data.dirs else {}

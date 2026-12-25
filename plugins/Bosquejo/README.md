@@ -79,7 +79,7 @@ To rename or delete a folder, right-click a folder card header or child module a
 
 - **Click** a file row to select it and open its preview (in the right split on wide panes, or in the slide-over drawer on narrow panes).
 - **Double-click** a file row to open it directly in a separate pane beside Bosquejo without flashing or leaving the narrow preview drawer open.
-- **Right-click** a file row, folder card header, or child module to open its context menu. Folder cards include **Collapse card** and **Expand card** actions at the top of the menu, plus **Move earlier** and **Move later** when **Manual (drag)** sort is active. Collapsed cards also offer an expand bar at the bottom of the card body.
+- **Right-click** a file row, folder card header, or child module to open its context menu. Folder cards and child modules offer **New file…**, **New folder…**, and **Paste `<name>`** when a file is cut, plus **Collapse card** / **Expand card** (and **Move earlier** / **Move later** when **Manual (drag)** sort is active) at the top of card menus. File rows include **Cut** and **Paste** to move files across folders. Collapsed cards also offer an expand bar at the bottom of the card body.
 - **Drag** folder cards on the grid in any browse sort mode to reorder them; dragging in a non-manual sort mode automatically snapshots the visible order and switches to **Manual (drag)** (persisted per directory in `tern.kv`). The **Current folder** card stays pinned first.
 
 ## Rename and two-step delete safety

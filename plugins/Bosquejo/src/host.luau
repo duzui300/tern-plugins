@@ -284,6 +284,13 @@ type DeleteModal = {
 	error: string?,
 }
 
+type FileClipboard = {
+	op: "cut",
+	root: string,
+	rel_path: string,
+	name: string,
+}
+
 type CollapsedDir = {
 	node: DirNode,
 	segs: { string },
@@ -2466,6 +2473,13 @@ local function trigger_rename_prompt(state: any, cx: BlockCx, rel_path: string, 
 	}))
 end
 
+local function trigger_create_prompt(cx: BlockCx, rel_dir: string, is_dir: boolean)
+	cx:open(encode_link(is_dir and "prompt_create_dir" or "prompt_create_file", {
+		block_pane = cx.pane,
+		dir = rel_dir,
+	}))
+end
+
 local function select_dirs_for_link_cap(dirs: { DirSummary }, current_path: string): { DirSummary }
 	if #dirs <= PICK_MAX_DIRS then
 		local out: { DirSummary } = {}
@@ -2610,6 +2624,13 @@ local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_nam
 				state.preview_seq += 1
 				state.drill_path = remap_path_prefix(state.drill_path, old_path, new_path) or ""
 				state.selected_path = remap_path_prefix(state.selected_path, old_path, new_path)
+				if state.clipboard ~= nil and same_root(state.clipboard.root, root) then
+					local next_clip = remap_path_prefix(state.clipboard.rel_path, old_path, new_path)
+					if next_clip ~= nil and next_clip ~= state.clipboard.rel_path then
+						state.clipboard.rel_path = next_clip
+						state.clipboard.name = basename_of(next_clip)
+					end
+				end
 				if state.preview and (state.preview.path == old_path or state.preview.path:sub(1, #old_path + 1) == old_path .. "/") then
 					state.preview = nil
 				end
@@ -2689,6 +2710,12 @@ local function execute_delete(state: any, cx: BlockCx)
 			if same_root(state.root, root) then
 				clear_preview_cache(state)
 				local deleted_prefix = target_path .. "/"
+				if state.clipboard ~= nil and same_root(state.clipboard.root, root) then
+					local cpath = state.clipboard.rel_path
+					if cpath == target_path or cpath:sub(1, #deleted_prefix) == deleted_prefix then
+						state.clipboard = nil
+					end
+				end
 				if state.selected_path == target_path or (state.selected_path and state.selected_path:sub(1, #deleted_prefix) == deleted_prefix) then
 					clear_selection(state)
 				end
@@ -2704,7 +2731,110 @@ local function execute_delete(state: any, cx: BlockCx)
 	)
 end
 
+local function execute_create_entry(state: any, cx: BlockCx, rel_dir: string, name: string, is_dir: boolean)
+	local clean_name = trim(name)
+	if clean_name == "" then
+		return
+	end
+
+	state.create_seq += 1
+	local seq = state.create_seq
+	local root = state.root
+	local subcmd = is_dir and "create-dir" or "create-file"
+
+	spawn_node_json(
+		state,
+		{ "node", DIR .. "/helpers/fileops.js", subcmd, root, rel_dir, clean_name },
+		FILEOP_TIMEOUT_MS,
+		function(ok, parsed, err_msg)
+			if not pane_alive(cx.pane) then return end
+			local succeeded = ok and type(parsed) == "table" and parsed.ok == true
+			if not succeeded then
+				if state.create_seq ~= seq then return end
+				cx:toast("error", is_dir and "Create folder failed" or "Create file failed", err_msg or "Could not create item")
+				cx:render()
+				return
+			end
+
+			local created_path = type(parsed.path) == "string" and parsed.path
+				or (rel_dir ~= "" and (rel_dir .. "/" .. clean_name) or clean_name)
+			cache_delete_root(state, root, false)
+			cache_delete_root(state, root, true)
+			if same_root(state.root, root) then
+				clear_preview_cache(state)
+				if not is_dir then
+					state.selected_path = created_path
+					state.preview = nil
+					state.preview_error = nil
+				end
+				trigger_scan(state, cx, not is_dir)
+			end
+
+			cx:toast("success", is_dir and "Folder created" or "File created", basename_of(created_path))
+			cx:render()
+		end
+	)
+end
+
+local function execute_paste_file(state: any, cx: BlockCx, dest_dir: string)
+	local clip: FileClipboard? = state.clipboard
+	if clip == nil or not same_root(clip.root, state.root) then
+		return
+	end
+	if parent_dir(clip.rel_path) == dest_dir then
+		cx:toast("info", "Paste", "File is already in that folder")
+		return
+	end
+
+	state.move_seq += 1
+	local seq = state.move_seq
+	local root = state.root
+	local src_path = clip.rel_path
+
+	spawn_node_json(
+		state,
+		{ "node", DIR .. "/helpers/fileops.js", "move", root, src_path, dest_dir },
+		FILEOP_TIMEOUT_MS,
+		function(ok, parsed, err_msg)
+			if not pane_alive(cx.pane) then return end
+			local succeeded = ok and type(parsed) == "table" and parsed.ok == true
+			if not succeeded then
+				if state.move_seq ~= seq then return end
+				cx:toast("error", "Paste failed", err_msg or "Could not move file")
+				cx:render()
+				return
+			end
+
+			local old_path = type(parsed.oldPath) == "string" and parsed.oldPath or src_path
+			local new_path = type(parsed.newPath) == "string" and parsed.newPath
+				or (dest_dir ~= "" and (dest_dir .. "/" .. basename_of(src_path)) or basename_of(src_path))
+			if state.clipboard ~= nil and same_root(state.clipboard.root, root) and state.clipboard.rel_path == src_path then
+				state.clipboard = nil
+			end
+			cache_delete_root(state, root, false)
+			cache_delete_root(state, root, true)
+			if same_root(state.root, root) then
+				clear_preview_cache(state)
+				stop_preview(state)
+				state.preview_seq += 1
+				if state.selected_path == old_path then
+					state.selected_path = new_path
+				end
+				if state.preview and state.preview.path == old_path then
+					state.preview = nil
+				end
+				trigger_scan(state, cx, true)
+			end
+
+			local dest_label = dest_dir ~= "" and dest_dir or basename_of(root)
+			cx:toast("success", "Moved", basename_of(new_path) .. " → " .. dest_label)
+			cx:render()
+		end
+	)
+end
+
 local function folder_context_menu(
+	state: any,
 	node: DirNode,
 	collapse_key: string?,
 	collapsed: boolean?,
@@ -2731,7 +2861,18 @@ local function folder_context_menu(
 		end
 		items[#items + 1] = "-"
 	end
-	items[#items + 1] = { id = "drill=" .. node.path, label = "Open folder", icon = "folder" }
+	items[#items + 1] = { id = "ask-new-file=" .. node.path, label = "New file…", icon = "file-plus" }
+	items[#items + 1] = { id = "ask-new-folder=" .. node.path, label = "New folder…", icon = "folder-plus" }
+	if state.clipboard ~= nil and same_root(state.clipboard.root, state.root) then
+		local same_dir = parent_dir(state.clipboard.rel_path) == node.path
+		items[#items + 1] = {
+			id = "paste-into=" .. node.path,
+			label = "Paste " .. state.clipboard.name,
+			icon = "clipboard",
+			disabled = same_dir and "Already in this folder" or nil,
+		}
+	end
+	items[#items + 1] = "-"
 	items[#items + 1] = { id = "open-terminal=" .. node.path, label = "Open terminal here", icon = "terminal" }
 	items[#items + 1] = { id = "copy-path=" .. node.path, label = "Copy absolute path", icon = "copy" }
 	items[#items + 1] = { id = "copy-rel=" .. node.path, label = "Copy relative path", icon = "copy" }
@@ -2744,11 +2885,31 @@ local function folder_context_menu(
 	return items
 end
 
-local function file_context_menu(file: FileEntry): { any }
+local function file_context_menu(state: any, file: FileEntry): { any }
+	local paste_item: any
+	if state.clipboard ~= nil and same_root(state.clipboard.root, state.root) then
+		local same_dir = parent_dir(state.clipboard.rel_path) == file.dir
+		paste_item = {
+			id = "paste-into=" .. file.dir,
+			label = "Paste " .. state.clipboard.name,
+			icon = "clipboard",
+			disabled = same_dir and "Already in this folder" or nil,
+		}
+	else
+		paste_item = {
+			id = "paste-into=" .. file.dir,
+			label = "Paste",
+			icon = "clipboard",
+			disabled = "Cut a file first",
+		}
+	end
 	return {
 		{ id = "open-beside=" .. file.path, label = "Open beside", icon = "doc" },
 		{ id = "open-tab=" .. file.path, label = "Open in new tab", icon = "doc" },
 		{ id = "glimpse=" .. file.path, label = "Glimpse", icon = "sparkle" },
+		"-",
+		{ id = "cut-file=" .. file.path, label = "Cut", icon = "scissors" },
+		paste_item,
 		"-",
 		{ id = "open-terminal=" .. file.dir, label = "Open terminal in folder", icon = "terminal" },
 		{ id = "copy-path=" .. file.path, label = "Copy absolute path", icon = "copy" },
@@ -2780,6 +2941,13 @@ end
 
 local function build_file_row(state: any, file: FileEntry, key_prefix: string): Node
 	local selected = state.selected_path == file.path
+	local is_cut = state.clipboard ~= nil
+		and same_root(state.clipboard.root, state.root)
+		and state.clipboard.rel_path == file.path
+	local row_class = selected and "bq-file bq-file-active" or "bq-file"
+	if is_cut then
+		row_class = row_class .. " bq-file-cut"
+	end
 	local meta_kids: { Node } = {}
 	if file.git then
 		meta_kids[#meta_kids + 1] = ui.el("span", {
@@ -2795,13 +2963,13 @@ local function build_file_row(state: any, file: FileEntry, key_prefix: string): 
 
 	return ui.el("div", {
 		key = key_prefix .. ":" .. file.path,
-		class = selected and "bq-file bq-file-active" or "bq-file",
+		class = row_class,
 		role = selected and "bq.file.sel" or "bq.file",
 		title = file.path,
 		actions = {
 			click = "select=" .. file.path,
 			dblclick = "open-beside=" .. file.path,
-			menu = file_context_menu(file),
+			menu = file_context_menu(state, file),
 		},
 	}, {
 		ui.node("icon", { key = "ico", name = file_icon(file), tone = selected and "accent" or nil }),
@@ -2997,7 +3165,7 @@ local function build_sub_block(state: any, snapshot: Snapshot, parent_node: DirN
 		title = snode.path,
 		actions = {
 			click = "drill=" .. snode.path,
-			menu = folder_context_menu(snode),
+			menu = folder_context_menu(state, snode),
 		},
 	}, main_kids)
 
@@ -3094,7 +3262,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			dirty_direct,
 			1,
 			nil,
-			folder_context_menu(node, card.key, collapsed),
+			folder_context_menu(state, node, card.key, collapsed),
 			node.path ~= "" and node.path or snapshot.root
 		)
 		if collapsed then
@@ -3136,7 +3304,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			cnode.dirtyCount,
 			#col.segs,
 			"drill=" .. cnode.path,
-			folder_context_menu(cnode, card.key, collapsed, allow_manual_move),
+			folder_context_menu(state, cnode, card.key, collapsed, allow_manual_move),
 			cnode.path
 		)
 		local sub_cols = collect_sorted_sub_cols(state, snapshot, cnode.childPaths)
@@ -3237,7 +3405,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		cnode.dirtyCount,
 		#col.segs,
 		"drill=" .. cnode.path,
-		folder_context_menu(cnode, card.key, collapsed, allow_manual_move),
+		folder_context_menu(state, cnode, card.key, collapsed, allow_manual_move),
 		cnode.path
 	)
 	if collapsed then
@@ -3283,7 +3451,7 @@ local function build_search_card(state: any, snapshot: Snapshot, grp: SearchCard
 		grp.dirty_hits,
 		1,
 		"drill-clear=" .. grp.dir,
-		node and folder_context_menu(node) or nil,
+		node and folder_context_menu(state, node) or nil,
 		grp.dir ~= "" and grp.dir or snapshot.root
 	)
 	local body_kids = build_file_rows_body(state, grp.files, "sf", SEARCH_ROW_CLAMP, ekey, false, "more match", "more matches")
@@ -4330,6 +4498,7 @@ local function switch_to_root(state: any, cx: BlockCx, target: string, reset_git
 	end
 	clear_selection(state)
 	clear_preview_cache(state)
+	state.clipboard = nil
 	state.root = target
 	state.drill_path = ""
 	state.query = ""
@@ -4530,6 +4699,9 @@ local block_def: BlockDef<any> = {
 			scan_child = nil,
 			rename_seq = 0,
 			delete_seq = 0,
+			create_seq = 0,
+			move_seq = 0,
+			clipboard = nil :: FileClipboard?,
 			modal = nil,
 			children = {},
 			timers = {},
@@ -4949,6 +5121,39 @@ local block_def: BlockDef<any> = {
 			local rel_p = val ~= "" and val or "."
 			cx:copy(rel_p)
 			cx:toast("info", "Copied relative path", rel_p)
+			return
+		elseif act == "ask-new-file" then
+			trigger_create_prompt(cx, val, false)
+			return
+		elseif act == "ask-new-folder" then
+			trigger_create_prompt(cx, val, true)
+			return
+		elseif act == "apply-create-file" and val ~= "" then
+			local payload = decode_b64_json(val)
+			if type(payload) == "table" and type(payload.name) == "string" then
+				local dir = if type(payload.dir) == "string" then payload.dir else ""
+				execute_create_entry(state, cx, dir, payload.name, false)
+			end
+			return
+		elseif act == "apply-create-dir" and val ~= "" then
+			local payload = decode_b64_json(val)
+			if type(payload) == "table" and type(payload.name) == "string" then
+				local dir = if type(payload.dir) == "string" then payload.dir else ""
+				execute_create_entry(state, cx, dir, payload.name, true)
+			end
+			return
+		elseif act == "cut-file" and val ~= "" then
+			local name = basename_of(val)
+			state.clipboard = {
+				op = "cut",
+				root = state.root,
+				rel_path = val,
+				name = name,
+			}
+			cx:toast("info", "Cut", name .. " ready to paste")
+			return
+		elseif act == "paste-into" then
+			execute_paste_file(state, cx, val)
 			return
 		elseif act == "ask-rename" and val ~= "" then
 			trigger_rename_prompt(state, cx, val, false)

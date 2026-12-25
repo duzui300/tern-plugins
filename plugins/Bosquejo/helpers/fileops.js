@@ -176,6 +176,55 @@ function resolveContainedTarget(rootReal, rawRelPath, options) {
   return { relPath, segments, absCandidate, parentReal, targetReal, lstat };
 }
 
+function resolveContainedDir(rootReal, rawRelDir) {
+  if (rawRelDir == null || rawRelDir === "" || rawRelDir === ".") {
+    return { relDir: "", dirReal: rootReal };
+  }
+  const { relPath, segments } = parseRelPath(rawRelDir, { forbidGit: true });
+  const absCandidate = path.resolve(rootReal, ...segments);
+  if (!isStrictlyInside(rootReal, absCandidate)) {
+    fail("Resolved directory escapes root directory");
+  }
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(absCandidate);
+  } catch {
+    fail(`Target directory does not exist: ${relPath}`);
+  }
+
+  let dirReal;
+  try {
+    dirReal = fs.realpathSync(absCandidate);
+  } catch {
+    fail(`Cannot resolve target directory: ${relPath}`);
+  }
+  if (!isStrictlyInside(rootReal, dirReal)) {
+    fail("Resolved directory escapes root directory");
+  }
+  if (
+    toPosix(path.relative(rootReal, dirReal))
+      .split("/")
+      .some((s) => s.toLowerCase() === ".git")
+  ) {
+    fail("Refusing operation inside .git");
+  }
+
+  let stat = lstat;
+  if (lstat.isSymbolicLink()) {
+    try {
+      stat = fs.statSync(dirReal);
+    } catch {
+      fail(`Target directory does not exist: ${relPath}`);
+    }
+  }
+  if (!stat.isDirectory()) {
+    fail(`Target is not a directory: ${relPath}`);
+  }
+
+  return { relDir: relPath, dirReal };
+}
+
 function queryGitForFile(rootReal, absTarget) {
   let porcelain;
   try {
@@ -610,6 +659,102 @@ function handleDelete(args) {
   });
 }
 
+function handleCreateEntry(args, isDir) {
+  const rootReal = resolveRoot(args[0]);
+  const dir = resolveContainedDir(rootReal, args[1]);
+  const name = validateNewName(args[2]);
+
+  const destAbs = path.join(dir.dirReal, name);
+  if (!isStrictlyInside(rootReal, destAbs)) {
+    fail("Destination escapes root directory");
+  }
+
+  const newRelPath = dir.relDir ? `${dir.relDir}/${name}` : name;
+
+  try {
+    if (isDir) {
+      fs.mkdirSync(destAbs, { recursive: false });
+    } else {
+      fs.writeFileSync(destAbs, "", { flag: "wx" });
+    }
+  } catch (err) {
+    if (err && err.code === "EEXIST") {
+      fail(`Destination already exists: ${newRelPath}`);
+    }
+    fail(`${isDir ? "Create folder" : "Create file"} failed: ${err.message}`);
+  }
+
+  ok({
+    path: newRelPath,
+    isDir,
+  });
+}
+
+function handleMove(args) {
+  const rootReal = resolveRoot(args[0]);
+  const target = resolveContainedTarget(rootReal, args[1], {
+    forbidGit: true,
+    followSymlink: false,
+  });
+  const destDir = resolveContainedDir(rootReal, args[2]);
+
+  if (target.lstat.isDirectory()) {
+    fail("Only files can be moved");
+  }
+
+  const fileName = path.basename(target.absCandidate);
+  const sourceAbs = path.join(target.parentReal, fileName);
+  const destAbs = path.join(destDir.dirReal, fileName);
+
+  if (!isStrictlyInside(rootReal, destAbs)) {
+    fail("Destination escapes root directory");
+  }
+
+  const newRelPath = destDir.relDir ? `${destDir.relDir}/${fileName}` : fileName;
+
+  if (isSamePath(sourceAbs, destAbs)) {
+    fail("File is already in that folder");
+  }
+
+  let destExists = false;
+  try {
+    fs.lstatSync(destAbs);
+    destExists = true;
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      fail(`Cannot check destination: ${err.message}`);
+    }
+  }
+  if (destExists) {
+    fail(`Destination already exists: ${newRelPath}`);
+  }
+
+  try {
+    fs.renameSync(sourceAbs, destAbs);
+  } catch (err) {
+    if (err && err.code === "EXDEV") {
+      try {
+        if (target.lstat.isSymbolicLink()) {
+          fs.symlinkSync(fs.readlinkSync(sourceAbs), destAbs);
+        } else {
+          fs.copyFileSync(sourceAbs, destAbs, fs.constants.COPYFILE_EXCL);
+        }
+        fs.unlinkSync(sourceAbs);
+      } catch (copyErr) {
+        fail(`Move failed: ${copyErr.message}`);
+      }
+    } else {
+      fail(`Move failed: ${err.message}`);
+    }
+  }
+
+  ok({
+    oldPath: target.relPath,
+    newPath: newRelPath,
+    isDir: false,
+  });
+}
+
 function main() {
   const argv = process.argv.slice(2);
   const subcommand = argv[0];
@@ -621,6 +766,12 @@ function main() {
     handleRename(rest);
   } else if (subcommand === "delete") {
     handleDelete(rest);
+  } else if (subcommand === "create-file") {
+    handleCreateEntry(rest, false);
+  } else if (subcommand === "create-dir") {
+    handleCreateEntry(rest, true);
+  } else if (subcommand === "move") {
+    handleMove(rest);
   } else {
     fail(`Unknown subcommand: ${subcommand || "(none)"}`);
   }

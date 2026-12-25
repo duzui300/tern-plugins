@@ -546,6 +546,12 @@
 	border-color: var(--bq-accent-border);
 }
 
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-file-cut {
+	opacity: 0.55;
+	border-style: dashed;
+	border-color: var(--l3);
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-file-name {
 	color: var(--t1);
 	flex: 1 1 auto;
