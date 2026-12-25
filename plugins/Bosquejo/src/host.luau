@@ -2963,6 +2963,7 @@ local function folder_context_menu(
 		items[#items + 1] = "-"
 		items[#items + 1] = { id = "ask-delete-dir=" .. node.path, label = "Delete…", icon = "trash", danger = true }
 	end
+	items[#items + 1] = { id = "copy", hidden = true }
 	return items
 end
 
@@ -2983,6 +2984,7 @@ local function file_context_menu(state: any, file: FileEntry): { any }
 		{ id = "ask-rename=" .. file.path, label = "Rename…", icon = "pen" },
 		"-",
 		{ id = "ask-delete=" .. file.path, label = "Delete…", icon = "trash", danger = true },
+		{ id = "copy", hidden = true },
 	}
 end
 
@@ -2996,6 +2998,7 @@ local function current_dir_context_menu(state: any, target_dir: string): { any }
 		{ id = "open-terminal=" .. target_dir, label = "Open terminal here", icon = "terminal" },
 		{ id = "copy-path=" .. target_dir, label = "Copy absolute path", icon = "copy" },
 		{ id = "copy-rel=" .. target_dir, label = "Copy relative path", icon = "copy" },
+		{ id = "copy", hidden = true },
 	}
 end
 
