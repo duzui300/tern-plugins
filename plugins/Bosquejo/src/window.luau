@@ -1257,68 +1257,6 @@ tern.files.button({
 	end,
 })
 
-tern.files.button({
-	id = "bosquejo-favorites",
-	title = "Favorite folders",
-	icon = "sparkle",
-	run = function(files: FilesInfo, cx: WindowCx)
-		if not is_local_host(cx, files.host) then
-			cx:toast("error", "Bosquejo only supports local folders")
-			return
-		end
-		favorites_cache = load_favorites()
-		local root = trim(files.root)
-		local items: { PickItem } = {}
-		if root ~= "" then
-			local is_fav = find_fav_index(favorites_cache, root) ~= nil
-			items[#items + 1] = {
-				id = "__toggle_current__",
-				label = if is_fav
-					then ('Remove "' .. basename_of(root) .. '" from Favorites')
-					else ('Add "' .. basename_of(root) .. '" to Favorites'),
-				detail = compact_path(root),
-				icon = if is_fav then "sparkle" else "folder-plus",
-				group = "Current folder",
-			}
-		end
-		for _, fav in ipairs(favorites_cache) do
-			items[#items + 1] = {
-				id = "__fav__:" .. fav.path,
-				label = fav_display_label(fav),
-				detail = compact_path(fav.path),
-				icon = "sparkle",
-				group = "Favorites",
-				current = if root ~= "" and same_fav_path(fav.path, root) then true else nil,
-			}
-		end
-		items[#items + 1] = {
-			id = "__manage__",
-			label = "Manage favorite folders…",
-			detail = "Add path, rename alias, reorder, or remove",
-			icon = "compass",
-			group = "Actions",
-		}
-		cx:pick({
-			items = items,
-			placeholder = "Favorite folders…",
-			icon = "sparkle",
-			action = "Open",
-		}):next(function(picked: PickItem?, _err: string?, cx2: WindowCx?)
-			if picked == nil or cx2 == nil then
-				return
-			end
-			local picked_id = if type(picked.id) == "string" then picked.id else ""
-			if picked_id == "__toggle_current__" then
-				toggle_favorite_folder(cx2, root, files.host)
-			elseif picked_id:sub(1, 8) == "__fav__:" then
-				open_in_files(cx2, picked_id:sub(9))
-			elseif picked_id == "__manage__" then
-				open_manage_favorites_picker(cx2, root)
-			end
-		end)
-	end,
-})
-
 tern.chrome.widget("places", {
 	name = "Places",
 	description = "Favorite folders for Files, Shell, and Bosquejo",
