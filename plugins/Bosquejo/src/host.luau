@@ -29,6 +29,7 @@ local MAX_GIT_DIFF_BUFFER = 2 * 1024 * 1024
 
 local KV_APPEARANCE_KEY = "appearance"
 local KV_MANUAL_ORDER_KEY = "manual_order"
+local KV_FAVORITES_KEY = "favorite_folders"
 local DEFAULT_SORT_BY = "git"
 local DEFAULT_SORT_DIR = "desc"
 local DEFAULT_BG_STYLE = "theme"
@@ -428,6 +429,11 @@ type Projection = {
 }
 
 type ManualOrderMap = { [string]: { string } }
+
+type FavoriteFolder = {
+	path: string,
+	label: string?,
+}
 
 local function trim(s: string?): string
 	return (s or ""):match("^%s*(.-)%s*$") or ""
@@ -1230,6 +1236,70 @@ local function read_manual_orders(): ManualOrderMap
 		end
 	end
 	return out
+end
+
+local function parse_favorites_table(raw: any): { FavoriteFolder }
+	local out: { FavoriteFolder } = {}
+	if type(raw) ~= "table" then
+		return out
+	end
+	local seen: { [string]: boolean } = {}
+	local is_win = tern.runtime.os == "windows"
+	for _, item in ipairs(raw) do
+		if type(item) == "table" and type(item.path) == "string" then
+			local norm = normalize_root(item.path)
+			if norm ~= "" then
+				local key = if is_win then norm:lower() else norm
+				if not seen[key] then
+					seen[key] = true
+					local lbl: string? = nil
+					if type(item.label) == "string" then
+						local trimmed = trim(item.label)
+						if trimmed ~= "" then
+							lbl = trimmed
+						end
+					end
+					out[#out + 1] = {
+						path = norm,
+						label = lbl,
+					}
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function read_favorites(): { FavoriteFolder }
+	local ok, stored = pcall(tern.kv.get, KV_FAVORITES_KEY)
+	if not ok or stored == nil then
+		return {}
+	end
+	if type(stored) == "string" then
+		local okj, decoded = pcall(tern.json.decode, stored)
+		if okj then
+			stored = decoded
+		else
+			return {}
+		end
+	end
+	return parse_favorites_table(stored)
+end
+
+local function is_favorited_path(state: any, abs_path: string?): boolean
+	if type(abs_path) ~= "string" or abs_path == "" then
+		return false
+	end
+	local favs = state and state.favorites
+	if type(favs) ~= "table" then
+		return false
+	end
+	for _, entry in ipairs(favs) do
+		if type(entry) == "table" and same_root(entry.path, abs_path) then
+			return true
+		end
+	end
+	return false
 end
 
 local function manual_order_key(root: string, drill_path: string): string
@@ -2702,6 +2772,7 @@ local function trigger_pick_folder(state: any, cx: BlockCx)
 	local parents = collect_parent_dirs(state.root, JUMP_PARENT_CAP)
 	cx:open(encode_link("pick_folder", {
 		block_pane = cx.pane,
+		root = state.root,
 		root_name = root_name,
 		current = state.drill_path,
 		dirs = tern.json.array(picked),
@@ -3849,7 +3920,14 @@ local function folder_context_menu(
 	end
 	items[#items + 1] = build_paste_menu_item(state, node.path)
 	items[#items + 1] = "-"
+	local node_abs = resolve_abs_path(state.root, node.path)
 	items[#items + 1] = { id = "open-terminal=" .. node.path, label = "Open terminal here", icon = "terminal" }
+	items[#items + 1] = { id = "open-in-files=" .. node.path, label = "Open in Files", icon = "folder-open" }
+	items[#items + 1] = {
+		id = "toggle-favorite=" .. node.path,
+		label = is_favorited_path(state, node_abs) and "Remove from Favorites" or "Add to Favorites",
+		icon = "sparkle",
+	}
 	items[#items + 1] = { id = "copy-path=" .. node.path, label = "Copy absolute path", icon = "copy" }
 	items[#items + 1] = { id = "copy-rel=" .. node.path, label = "Copy relative path", icon = "copy" }
 	if node.path ~= "" then
@@ -3884,6 +3962,7 @@ local function file_context_menu(state: any, file: FileEntry): { any }
 end
 
 local function current_dir_context_menu(state: any, target_dir: string): { any }
+	local target_abs = resolve_abs_path(state.root, target_dir)
 	return {
 		{ id = "ask-new-file=" .. target_dir, label = "New file…", icon = "file-plus" },
 		{ id = "ask-new-folder=" .. target_dir, label = "New folder…", icon = "folder-plus" },
@@ -3891,6 +3970,12 @@ local function current_dir_context_menu(state: any, target_dir: string): { any }
 		build_paste_menu_item(state, target_dir),
 		"-",
 		{ id = "open-terminal=" .. target_dir, label = "Open terminal here", icon = "terminal" },
+		{ id = "open-in-files=" .. target_dir, label = "Open in Files", icon = "folder-open" },
+		{
+			id = "toggle-favorite=" .. target_dir,
+			label = is_favorited_path(state, target_abs) and "Remove from Favorites" or "Add to Favorites",
+			icon = "sparkle",
+		},
 		{ id = "copy-path=" .. target_dir, label = "Copy absolute path", icon = "copy" },
 		{ id = "copy-rel=" .. target_dir, label = "Copy relative path", icon = "copy" },
 		{ id = "copy", hidden = true },
@@ -4540,6 +4625,26 @@ local function build_settings_menu_items(state: any): { any }
 		icon = "layers",
 	}
 
+	items[#items + 1] = "-"
+	items[#items + 1] = { header = "Favorites" }
+	items[#items + 1] = {
+		id = "toggle-favorite",
+		label = is_favorited_path(state, state.root) and "Remove root from Favorites" or "Add root to Favorites",
+		icon = "sparkle",
+		disabled = state.root == "" and "No root folder" or nil,
+	}
+	items[#items + 1] = {
+		id = "manage-favorites",
+		label = "Manage favorite folders…",
+		icon = "compass",
+	}
+	items[#items + 1] = {
+		id = "open-in-files=",
+		label = "Open root in Files",
+		icon = "folder-open",
+		disabled = state.root == "" and "No root folder" or nil,
+	}
+
 	return items
 end
 
@@ -4582,6 +4687,7 @@ local function build_topbar(state: any): Node
 	end
 
 	local git_label = total_dirty > 0 and ("Git " .. tostring(total_dirty)) or "Git"
+	local is_root_fav = is_favorited_path(state, state.root)
 	local right_kids: { Node } = {
 		ui.button("Jump", {
 			key = "jump-btn",
@@ -4623,6 +4729,18 @@ local function build_topbar(state: any): Node
 			busy = (state.scan_mode == "active"),
 			title = "Rescan directory (r)",
 			actions = { click = "refresh" },
+		}),
+		ui.button("", {
+			key = "fav-btn",
+			icon = "sparkle",
+			role = "bq.icon-btn",
+			size = "sm",
+			variant = is_root_fav and "default" or "quiet",
+			on = is_root_fav,
+			tone = is_root_fav and "accent" or nil,
+			disabled = state.root == "",
+			title = is_root_fav and "Favorited folder (click or press s to remove)" or "Add current folder to Favorites (s)",
+			actions = { click = "toggle-favorite" },
 		}),
 		ui.button("", {
 			key = "pin-btn",
@@ -5732,6 +5850,7 @@ local block_def: BlockDef<any> = {
 		local sort_dir = type(saved) == "table" and validate_sort_dir(saved.sort_dir, sort_opt.default_dir) or sort_opt.default_dir
 		local bg_style, drawer_style = read_appearance_prefs()
 		local manual_orders = read_manual_orders()
+		local favorites = read_favorites()
 		local initial_wide = (cx.cols or 80) >= WIDE_COLS
 
 		local state: any = {
@@ -5745,6 +5864,7 @@ local block_def: BlockDef<any> = {
 			sort_dir = sort_dir,
 			sort_ver = 0,
 			manual_orders = manual_orders,
+			favorites = favorites,
 			bg_style = bg_style,
 			drawer_style = drawer_style,
 			card_overrides = {},
@@ -5924,6 +6044,12 @@ local block_def: BlockDef<any> = {
 		elseif k.name == "p" and no_mod then
 			toggle_pin(state)
 			return true
+		elseif k.name == "s" and no_mod then
+			if state.root ~= "" then
+				cx:open(encode_link("toggle_favorite", { block_pane = cx.pane, path = state.root }))
+				return true
+			end
+			return false
 		elseif k.name == "r" and no_mod then
 			cache_delete_root(state, state.root, state.show_hidden)
 			clear_preview_cache(state)
@@ -6055,6 +6181,18 @@ local block_def: BlockDef<any> = {
 			else
 				state.bg_style, state.drawer_style = read_appearance_prefs()
 			end
+			return
+		end
+
+		if act == "sync-favorites" then
+			if val ~= "" then
+				local decoded = decode_b64_json(val)
+				if type(decoded) == "table" then
+					state.favorites = parse_favorites_table(decoded)
+					return
+				end
+			end
+			state.favorites = read_favorites()
 			return
 		end
 
@@ -6202,6 +6340,21 @@ local block_def: BlockDef<any> = {
 			return
 		elseif act == "open-terminal" then
 			open_terminal_link(state, cx, val)
+			return
+		elseif act == "toggle-favorite" then
+			local target = val ~= "" and resolve_abs_path(state.root, val) or state.root
+			if target ~= "" then
+				cx:open(encode_link("toggle_favorite", { block_pane = cx.pane, path = target }))
+			end
+			return
+		elseif act == "open-in-files" then
+			local target = resolve_abs_path(state.root, val)
+			if target ~= "" then
+				cx:open(encode_link("open_in_files", { block_pane = cx.pane, path = target }))
+			end
+			return
+		elseif act == "manage-favorites" then
+			cx:open(encode_link("manage_favorites", { block_pane = cx.pane, path = state.root }))
 			return
 		elseif act == "copy-path" then
 			local abs_p = os_path(resolve_abs_path(state.root, val))

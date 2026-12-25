@@ -16,10 +16,11 @@ Bosquejo is a spatial directory explorer block for Tern. It projects local folde
 - **Compact overview mode.** Press `c` or click **Compact** in the top bar to collapse cards into dense module chip summaries and one-line file previews. Expand or collapse any individual card from its right-click menu or by clicking a collapsed card's expand bar.
 - **Multi-mode sorting and manual drag order.** Open the top-right **Settings** menu to sort cards, nested modules, and files by **Git priority**, **Name**, **File size**, **Card size**, **Modified**, **Created**, or **Manual (drag)** with an independent **Ascending** or **Descending** order toggle. **File size** orders by total bytes, while **Card size** orders by rendered card visual weight. **Git priority** keeps uncommitted changes ahead of clean entries, and pressing `g` or clicking **Git** hides clean entries while selecting the **Diff** preview tab. Drag folder cards directly on the grid in any browse sort mode to snapshot the current order and switch to **Manual (drag)** automatically (persisted per directory in `tern.kv`), or use **Move earlier** and **Move later** from a card's context menu when **Manual (drag)** is active.
 - **In-tab Auto-Follow & Pin.** Bosquejo opens pinned to its folder by default. Press `p` or click the top-right **Pin** icon button to unpin and follow the focused pane's folder within the same tab (`Following` badge shown in the breadcrumb bar). Switching to a subfolder inside the current root drills immediately without rescanning, and switching across up to 8 recently visited roots restores from an in-memory LRU snapshot cache with silent background revalidation. Manually changing the root re-pins the pane.
-- **Built-in Settings menu.** Click **Settings** in the top-right bar to switch sort mode, sort order, **Compact overview**, **Show hidden files**, **Background style**, and **Preview drawer** style from one place.
+- **Built-in Settings menu.** Click **Settings** in the top-right bar to switch sort mode, sort order, **Compact overview**, **Show hidden files**, **Background style**, **Preview drawer** style, and **Favorites** actions from one place.
+- **Favorite Folders (Places).** Pin frequently used local folders to a shared list persisted in `tern.kv` and synced across Bosquejo, the built-in Files pane, the bottom **Places** widget, and the Command Palette. Toggle the active Bosquejo root with the top-right favorite button or `s`, jump straight to any favorite from the `f` Jump picker's **Favorites** section (reusing the 8-entry LRU root cache), open or favorite any folder from its right-click menu (**Open in Files**, **Add to Favorites** / **Remove from Favorites**), or manage labels and ordering from the **Settings** menu.
 - **Sibling-jump breadcrumbs.** Click any segment in the breadcrumb bar to climb back up, or open its menu to switch directly to a sibling folder.
 - **Native instant preview.** Selecting a file loads its preview in the right pane (or in a slide-over drawer on narrow panes) using Tern's native code, Markdown, media, and Git diff renderers. Code and Markdown Raw previews display inline Git gutter marks for added, modified, and deleted lines, and tracked diffs compare against `HEAD` to combine staged and unstaged changes.
-- **Fuzzy folder jump.** Press `f` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree, or climb directly to ancestor parent folders above the current root without typing a path.
+- **Fuzzy folder jump.** Press `f` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree, switch directly to a favorited root, or climb directly to ancestor parent folders above the current root without typing a path.
 - **Smart search filter.** Press `/` or click the bottom filter bar to search across the scanned tree. Folder-name matches render as deduplicated nested skeleton cards (with parent paths in the subtitle), while filename matches render as direct clickable file cards with leaf-first headers. Press `Escape` once to leave the input (keeping results for `j`/`k` navigation) and a second time to clear the filter.
 - **Safe rename and delete.** Rename validates target names inside the root directory, and delete requires a two-step confirmation overlay.
 - **Silent auto-refresh.** Bosquejo quietly rescans when a pane gains focus, a shell command finishes, or an agent turn finishes, updating only when files or Git status change. Press `r` at any time for a manual rescan.
@@ -43,8 +44,9 @@ tern plugin list
 
 ## Entry points
 
-- **Files pane button.** Click **Open in Bosquejo** in the built-in Files pane header to open the active local folder beside the current pane.
-- **Command Palette.** Run **Open Bosquejo** (`plugin.bosquejo.open`) to open Bosquejo at the focused pane's working directory, or run **Open Bosquejo Beside** (`plugin.bosquejo.open-beside`) to open it in a split.
+- **Files pane buttons.** Click **Open in Bosquejo** in the built-in Files pane header to open the active local folder beside the current pane. Click **Favorite folders** in the Files pane header to pin or unpin the active folder and switch the left Files pane directly (`cx:open(path)` without opening a terminal).
+- **Bottom Places widget.** Add Bosquejo's **Places** status widget (`tern.chrome.widget`) via **Command Palette → Edit widgets…**. Opening it displays one row per favorite with quick **Files**, **Shell**, and **Bosquejo** buttons plus a toggle row for the current folder.
+- **Command Palette.** Run **Open Bosquejo** (`plugin.bosquejo.open`) to open Bosquejo at the focused pane's working directory, or run **Open Bosquejo Beside** (`plugin.bosquejo.open-beside`) to open it in a split. For favorites, run **Bosquejo: Favorite Folders…** (`Ctrl+Alt+P`), **Bosquejo: Toggle Favorite Current Folder**, or **Bosquejo: Manage Favorite Folders…**.
 - **Block picker.** Create a **Bosquejo** block directly from the palette block list.
 
 ## Appearance
@@ -62,10 +64,12 @@ Customize Bosquejo's surface and preview drawer live from the top-right **Settin
 | `Enter` | Open the selected file beside in Tern |
 | `Space` | Open the selected file in Tern's native glimpse preview |
 | `o` | Open or change the root folder |
-| `f` | Open the fuzzy folder jump picker (`cx:pick`), including parent folders above the current root |
+| `f` | Open the fuzzy folder jump picker (`cx:pick`), including favorite roots and parent folders above the current root |
 | `g` | Toggle the Git-modified files filter (selects the Diff preview tab) |
 | `c` | Toggle global Compact card overview mode |
 | `p` | Toggle Pin / Auto-Follow for the focused pane in the current tab |
+| `s` | Add or remove the current Bosquejo root folder in Favorites |
+| `Ctrl+Alt+P` | Open **Bosquejo: Favorite Folders…** from anywhere in Tern |
 | `/` | Focus the bottom search filter (folder-name matches render nested skeleton cards; filename matches render direct file cards) |
 | `Backspace` | Drill up one directory level |
 | `F2` | Rename the selected file |
@@ -79,7 +83,7 @@ To rename or delete a folder, right-click a folder card header or child module a
 
 - **Click** a file row to select it and open its preview (in the right split on wide panes, or in the slide-over drawer on narrow panes).
 - **Double-click** a file row to open it directly in a separate pane beside Bosquejo without flashing or leaving the narrow preview drawer open.
-- **Right-click** a file row, folder card header, child module, or blank area of the cards grid to open its context menu. File rows and non-root folders provide unified **Cut**, **Copy**, and **Paste** actions (with auto-numbered copy suffixes like `name copy.ext` and `.git` exclusion on folder copies). Folder cards, child modules, and blank-area menus also offer **New file…** and **New folder…**, and empty directories display quick **New file…**, **New folder…**, and **Paste** buttons. When an item is armed in the clipboard, a clickable **Cut: `<name>` ×** or **Copy: `<name>` ×** pill appears in the breadcrumb bar to track or clear it across folders. Folder card menus also include **Collapse card** / **Expand card** (and **Move earlier** / **Move later** when **Manual (drag)** sort is active). Collapsed cards offer an expand bar at the bottom of the card body.
+- **Right-click** a file row, folder card header, child module, or blank area of the cards grid to open its context menu. File rows and non-root folders provide unified **Cut**, **Copy**, and **Paste** actions (with auto-numbered copy suffixes like `name copy.ext` and `.git` exclusion on folder copies). Folder cards, child modules, and blank-area menus also offer **New file…**, **New folder…**, **Open in Files**, and **Add to Favorites** / **Remove from Favorites**, and empty directories display quick **New file…**, **New folder…**, and **Paste** buttons. When an item is armed in the clipboard, a clickable **Cut: `<name>` ×** or **Copy: `<name>` ×** pill appears in the breadcrumb bar to track or clear it across folders. Folder card menus also include **Collapse card** / **Expand card** (and **Move earlier** / **Move later** when **Manual (drag)** sort is active). Collapsed cards offer an expand bar at the bottom of the card body.
 - **Drag** folder cards on the grid in any browse sort mode to reorder them; dragging in a non-manual sort mode automatically snapshots the visible order and switches to **Manual (drag)** (persisted per directory in `tern.kv`). The **Current folder** card stays pinned first.
 
 ## Rename and two-step delete safety

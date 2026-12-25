@@ -3,10 +3,12 @@
 local KIND = "bosquejo.explorer"
 local LINK_SCHEME = "tern-bosquejo://"
 local KV_APPEARANCE_KEY = "appearance"
+local KV_FAVORITES_KEY = "favorite_folders"
 local DEFAULT_BG_STYLE = "theme"
 local DEFAULT_DRAWER_STYLE = "solid"
 local AUTO_REFRESH_DEBOUNCE_MS = 350
 local FOLLOW_DEBOUNCE_MS = 150
+local MAX_WIDGET_FAVORITES = 28
 
 type StyleOption = {
 	id: string,
@@ -18,6 +20,11 @@ type StyleOption = {
 type AppearancePrefs = {
 	bg_style: string,
 	drawer_style: string,
+}
+
+type FavoriteFolder = {
+	path: string,
+	label: string?,
 }
 
 type PendingRefresh = {
@@ -248,16 +255,9 @@ local function resolve_cwd(cx: WindowCx): string
 	local focused_id = cx.session:focused()
 	if focused_id then
 		local info = cx.session:pane(focused_id)
-		if info then
-			if type(info.cwd) == "string" and trim(info.cwd) ~= "" then
-				return trim(info.cwd)
-			end
-			if type(info.path) == "string" and trim(info.path) ~= "" then
-				local parent = dirname(trim(info.path))
-				if parent ~= "" then
-					return parent
-				end
-			end
+		local dir = resolve_pane_dir(info)
+		if dir ~= "" then
+			return dir
 		end
 	end
 	for _, pane in ipairs(cx.session:panes()) do
@@ -266,15 +266,219 @@ local function resolve_cwd(cx: WindowCx): string
 		end
 	end
 	for _, pane in ipairs(cx.session:panes()) do
-		if type(pane.path) == "string" and trim(pane.path) ~= "" then
-			local parent = dirname(trim(pane.path))
-			if parent ~= "" then
-				return parent
-			end
+		local dir = resolve_pane_dir(pane)
+		if dir ~= "" then
+			return dir
 		end
 	end
 	return ""
 end
+
+local function clamp_text(text: string, max_len: number): string
+	if #text <= max_len then
+		return text
+	end
+	if max_len <= 3 then
+		return text:sub(1, max_len)
+	end
+	local cut = max_len - 3
+	while cut > 0 do
+		local b = string.byte(text, cut + 1)
+		if b == nil or b < 0x80 or b >= 0xC0 then
+			break
+		end
+		cut -= 1
+	end
+	return text:sub(1, cut) .. "…"
+end
+
+local function normalize_fav_path(p: string?): string
+	local s = trim(p)
+	if s == "" then
+		return ""
+	end
+	s = (s:gsub("\\", "/"))
+	if s:match("^/+$") then
+		return "/"
+	end
+	if s:match("^[A-Za-z]:/+$") then
+		return s:sub(1, 1):upper() .. ":/"
+	end
+	s = (s:gsub("/+$", ""))
+	if s:match("^[A-Za-z]:$") then
+		return s:sub(1, 1):upper() .. ":/"
+	end
+	if s:match("^[a-z]:/") then
+		return s:sub(1, 1):upper() .. s:sub(2)
+	end
+	return s
+end
+
+local function fav_path_key(p: string?): string
+	local norm = normalize_fav_path(p)
+	if norm == "" then
+		return ""
+	end
+	if tern.runtime.os == "windows" then
+		return norm:lower()
+	end
+	return norm
+end
+
+local function same_fav_path(a: string?, b: string?): boolean
+	local ka = fav_path_key(a)
+	if ka == "" then
+		return false
+	end
+	return ka == fav_path_key(b)
+end
+
+local function to_os_path(p: string): string
+	if tern.runtime.os == "windows" then
+		return (p:gsub("/", "\\"))
+	end
+	return p
+end
+
+local function is_abs_path(p: string): boolean
+	if p == "" then
+		return false
+	end
+	if p:sub(1, 2) == "//" then
+		return p:match("^//[^/]+/[^/]+") ~= nil
+	end
+	return p:sub(1, 1) == "/" or p:match("^[A-Za-z]:/") ~= nil
+end
+
+local function is_valid_local_dir(p: string): (boolean, string)
+	local norm = normalize_fav_path(p)
+	if norm == "" or not is_abs_path(norm) then
+		return false, ""
+	end
+	local os_p = to_os_path(norm)
+	local ok_exists, exists = pcall(tern.fs.exists, os_p)
+	if not ok_exists or not exists then
+		return false, ""
+	end
+	local ok_list = pcall(tern.fs.list, os_p)
+	if not ok_list then
+		return false, ""
+	end
+	return true, norm
+end
+
+local function basename_of(p: string?): string
+	local norm = normalize_fav_path(p)
+	if norm == "" then
+		return ""
+	end
+	if norm == "/" or norm:match("^[A-Za-z]:/$") then
+		return norm
+	end
+	local base = norm:match("([^/]+)$")
+	return base or norm
+end
+
+local function compact_path(p: string?): string
+	local norm = normalize_fav_path(p)
+	if norm == "" or #norm <= 56 then
+		return norm
+	end
+	local prefix = ""
+	local rest = norm
+	local unc = norm:match("^(//[^/]+/[^/]+)/")
+	if unc then
+		prefix = unc .. "/"
+		rest = norm:sub(#prefix + 1)
+	elseif norm:match("^[A-Za-z]:/") then
+		prefix = norm:sub(1, 3)
+		rest = norm:sub(4)
+	elseif norm:sub(1, 1) == "/" then
+		prefix = "/"
+		rest = norm:sub(2)
+	end
+	local segs: { string } = {}
+	for seg in rest:gmatch("[^/]+") do
+		segs[#segs + 1] = seg
+	end
+	if #segs >= 2 then
+		local tail = segs[#segs - 1] .. "/" .. segs[#segs]
+		if #prefix + 4 + #tail <= 64 then
+			return prefix .. "…/" .. tail
+		end
+	end
+	if #segs >= 1 then
+		return prefix .. "…/" .. clamp_text(segs[#segs], 44)
+	end
+	return clamp_text(norm, 56)
+end
+
+local function fav_display_label(fav: FavoriteFolder): string
+	if type(fav.label) == "string" then
+		local lbl = trim(fav.label)
+		if lbl ~= "" then
+			return lbl
+		end
+	end
+	local base = basename_of(fav.path)
+	return if base ~= "" then base else fav.path
+end
+
+local function find_fav_index(list: { FavoriteFolder }, path: string?): number?
+	local key = fav_path_key(path)
+	if key == "" then
+		return nil
+	end
+	for i, fav in ipairs(list) do
+		if fav_path_key(fav.path) == key then
+			return i
+		end
+	end
+	return nil
+end
+
+local function sanitize_favorites(raw: any): { FavoriteFolder }
+	local clean: { FavoriteFolder } = {}
+	local seen: { [string]: boolean } = {}
+	if type(raw) ~= "table" then
+		return clean
+	end
+	for _, entry in ipairs(raw) do
+		if type(entry) == "table" and type(entry.path) == "string" then
+			local norm = normalize_fav_path(entry.path)
+			if norm ~= "" and is_abs_path(norm) then
+				local key = fav_path_key(norm)
+				if key ~= "" and not seen[key] then
+					seen[key] = true
+					local lbl: string? = nil
+					if type(entry.label) == "string" then
+						local t = trim(entry.label)
+						if t ~= "" and t ~= basename_of(norm) then
+							lbl = t
+						end
+					end
+					if lbl ~= nil then
+						clean[#clean + 1] = { path = norm, label = lbl }
+					else
+						clean[#clean + 1] = { path = norm }
+					end
+				end
+			end
+		end
+	end
+	return clean
+end
+
+local function load_favorites(): { FavoriteFolder }
+	local ok, stored = pcall(tern.kv.get, KV_FAVORITES_KEY)
+	if not ok then
+		return {}
+	end
+	return sanitize_favorites(stored)
+end
+
+local favorites_cache: { FavoriteFolder } = load_favorites()
+local active_dir_cache: string = ""
 
 local function open_bosquejo(cx: WindowCx, dir: string?, how: How?)
 	if not is_local_host(cx, nil) then
@@ -292,6 +496,447 @@ end
 local function send_block_action(cx: WindowCx, pane_id: number, act: string, value: any)
 	pcall(function()
 		cx.session:event(pane_id, { ev = "action", act = act, value = value })
+	end)
+end
+
+local function broadcast_sync_favorites(cx: WindowCx, list: { FavoriteFolder })
+	local encoded = b64url_encode(tern.json.encode(tern.json.array(list)))
+	for _, p in ipairs(cx.session:panes()) do
+		if p.block == KIND then
+			send_block_action(cx, p.pane, "sync-favorites", encoded)
+		end
+	end
+end
+
+local function save_favorites(cx: WindowCx?, list: { FavoriteFolder }): (boolean, string?)
+	local clean = sanitize_favorites(list)
+	local ok, err = pcall(tern.kv.set, KV_FAVORITES_KEY, tern.json.array(clean))
+	favorites_cache = clean
+	pcall(tern.chrome.refresh)
+	if cx ~= nil then
+		broadcast_sync_favorites(cx, clean)
+	end
+	if ok then
+		return true, nil
+	end
+	return false, tostring(err)
+end
+
+local function open_terminal_tab(cx: WindowCx, dir: string)
+	local clean = trim(dir)
+	local spec: TabSpec = if clean ~= "" then { cwd = clean } else {}
+	local ok, tab_id, err = pcall(function()
+		return cx.layout:tab(spec)
+	end)
+	if not ok then
+		cx:toast("error", "Could not open terminal", tostring(tab_id):sub(1, 200))
+	elseif not tab_id then
+		cx:toast("error", "Could not open terminal", tostring(err or "unknown error"):sub(1, 200))
+	end
+end
+
+local function open_in_files(cx: WindowCx, dir: string)
+	if not is_local_host(cx, nil) then
+		cx:toast("error", "Bosquejo only supports local folders")
+		return
+	end
+	local ok_dir, norm = is_valid_local_dir(dir)
+	if not ok_dir then
+		cx:toast("error", "Folder not found", if trim(dir) ~= "" then trim(dir) else "Invalid folder path.")
+		return
+	end
+	cx:open(to_os_path(norm))
+end
+
+local function open_favorite_shell(cx: WindowCx, dir: string)
+	if not is_local_host(cx, nil) then
+		cx:toast("error", "Bosquejo only supports local folders")
+		return
+	end
+	local ok_dir, norm = is_valid_local_dir(dir)
+	if not ok_dir then
+		cx:toast("error", "Folder not found", if trim(dir) ~= "" then trim(dir) else "Invalid folder path.")
+		return
+	end
+	open_terminal_tab(cx, to_os_path(norm))
+end
+
+local function open_or_focus_bosquejo(cx: WindowCx, dir: string)
+	if not is_local_host(cx, nil) then
+		cx:toast("error", "Bosquejo only supports local folders")
+		return
+	end
+	local ok_dir, norm = is_valid_local_dir(dir)
+	if not ok_dir then
+		cx:toast("error", "Folder not found", if trim(dir) ~= "" then trim(dir) else "Invalid folder path.")
+		return
+	end
+	local focused_id = cx.session:focused()
+	local focused_info = if focused_id ~= nil then cx.session:pane(focused_id) else nil
+	local focused_tab = if focused_info ~= nil then focused_info.tab else nil
+	local target_pane: number? = nil
+	for _, p in ipairs(cx.session:panes()) do
+		if p.block == KIND and not p.parked then
+			if focused_tab ~= nil then
+				if p.tab == focused_tab then
+					target_pane = p.pane
+					break
+				end
+			else
+				target_pane = p.pane
+				break
+			end
+		end
+	end
+	if target_pane ~= nil then
+		send_block_action(cx, target_pane, "set-root", norm)
+		pcall(function()
+			cx.layout:focus(target_pane)
+		end)
+	else
+		open_bosquejo(cx, to_os_path(norm), "beside")
+	end
+end
+
+local function toggle_favorite_folder(cx: WindowCx, dir: string, host_name: string?): boolean
+	if not is_local_host(cx, host_name) then
+		cx:toast("error", "Bosquejo only supports local folders")
+		return false
+	end
+	local raw = trim(dir)
+	if raw == "" then
+		cx:toast("info", "Bosquejo", "No local folder focused.")
+		return false
+	end
+	local list = load_favorites()
+	local idx = find_fav_index(list, raw)
+	if idx ~= nil then
+		local removed = table.remove(list, idx)
+		local ok_save, save_err = save_favorites(cx, list)
+		local name = if removed ~= nil then fav_display_label(removed) else basename_of(raw)
+		if ok_save then
+			cx:toast("info", "Removed from Favorites", name)
+		else
+			cx:toast("warning", "Bosquejo", "Removed from Favorites (failed to save: " .. tostring(save_err) .. ")")
+		end
+		return true
+	end
+	local ok_dir, norm = is_valid_local_dir(raw)
+	if not ok_dir then
+		cx:toast("error", "Folder not found", raw)
+		return false
+	end
+	list[#list + 1] = { path = norm }
+	local ok_save, save_err = save_favorites(cx, list)
+	if ok_save then
+		cx:toast("info", "Added to Favorites", basename_of(norm))
+	else
+		cx:toast("warning", "Bosquejo", "Added to Favorites (failed to save: " .. tostring(save_err) .. ")")
+	end
+	return true
+end
+
+local function add_favorite_folder(cx: WindowCx, dir: string): boolean
+	if not is_local_host(cx, nil) then
+		cx:toast("error", "Bosquejo only supports local folders")
+		return false
+	end
+	local raw = trim(dir)
+	local ok_dir, norm = is_valid_local_dir(raw)
+	if not ok_dir then
+		cx:toast("error", "Folder not found", if raw ~= "" then raw else "Invalid folder path.")
+		return false
+	end
+	local list = load_favorites()
+	if find_fav_index(list, norm) ~= nil then
+		cx:toast("info", "Already in Favorites", basename_of(norm))
+		return false
+	end
+	list[#list + 1] = { path = norm }
+	local ok_save, save_err = save_favorites(cx, list)
+	if ok_save then
+		cx:toast("info", "Added to Favorites", basename_of(norm))
+	else
+		cx:toast("warning", "Bosquejo", "Added to Favorites (failed to save: " .. tostring(save_err) .. ")")
+	end
+	return true
+end
+
+local function remove_favorite_folder(cx: WindowCx, path: string)
+	local list = load_favorites()
+	local idx = find_fav_index(list, path)
+	if idx == nil then
+		return
+	end
+	local removed = table.remove(list, idx)
+	local ok_save, save_err = save_favorites(cx, list)
+	local name = if removed ~= nil then fav_display_label(removed) else basename_of(path)
+	if ok_save then
+		cx:toast("info", "Removed from Favorites", name)
+	else
+		cx:toast("warning", "Bosquejo", "Removed from Favorites (failed to save: " .. tostring(save_err) .. ")")
+	end
+end
+
+local function move_favorite_to_top(cx: WindowCx, path: string)
+	local list = load_favorites()
+	local idx = find_fav_index(list, path)
+	if idx == nil then
+		return
+	end
+	if idx == 1 then
+		cx:toast("info", "Favorites", fav_display_label(list[1]) .. " is already at the top.")
+		return
+	end
+	local item = table.remove(list, idx)
+	if item ~= nil then
+		table.insert(list, 1, item)
+		local ok_save, save_err = save_favorites(cx, list)
+		if ok_save then
+			cx:toast("info", "Moved to top", fav_display_label(item))
+		else
+			cx:toast("warning", "Bosquejo", "Moved to top (failed to save: " .. tostring(save_err) .. ")")
+		end
+	end
+end
+
+local function prompt_rename_favorite(cx: WindowCx, path: string)
+	local list = load_favorites()
+	local idx = find_fav_index(list, path)
+	if idx == nil then
+		return
+	end
+	local fav = list[idx]
+	local current_label = if type(fav.label) == "string" then fav.label else ""
+	cx:prompt({
+		value = current_label,
+		placeholder = "Alias (leave empty to use folder name)…",
+		icon = "pen",
+		action = "Save",
+	}):next(function(val: string?, _err: string?, cx2: WindowCx?)
+		if val == nil or cx2 == nil then
+			return
+		end
+		local list2 = load_favorites()
+		local idx2 = find_fav_index(list2, fav.path)
+		if idx2 == nil then
+			return
+		end
+		local trimmed = trim(val)
+		local base = basename_of(list2[idx2].path)
+		if trimmed == "" or trimmed == base then
+			list2[idx2].label = nil
+		else
+			list2[idx2].label = trimmed
+		end
+		local ok_save, save_err = save_favorites(cx2, list2)
+		if ok_save then
+			cx2:toast("info", "Favorite renamed", fav_display_label(list2[idx2]))
+		else
+			cx2:toast("warning", "Bosquejo", "Favorite renamed (failed to save: " .. tostring(save_err) .. ")")
+		end
+	end)
+end
+
+local function prompt_add_favorite_by_path(cx: WindowCx, default_path: string?)
+	cx:prompt({
+		value = trim(default_path),
+		placeholder = "Absolute folder path…",
+		icon = "folder-plus",
+		action = "Add",
+	}):next(function(val: string?, _err: string?, cx2: WindowCx?)
+		if val == nil or cx2 == nil then
+			return
+		end
+		local raw = trim(val)
+		if raw == "" then
+			return
+		end
+		add_favorite_folder(cx2, raw)
+	end)
+end
+
+local function open_favorite_actions_picker(cx: WindowCx, fav: FavoriteFolder, manage_mode: boolean)
+	local label = fav_display_label(fav)
+	local os_path = to_os_path(fav.path)
+	local items: { PickItem }
+	if manage_mode then
+		items = {
+			{ id = "rename", label = "Rename alias…", detail = label, icon = "pen" },
+			{ id = "top", label = "Move to top", detail = "Pin first in Places and pickers", icon = "arrow-up" },
+			{ id = "files", label = "Open in Files", detail = compact_path(fav.path), icon = "folder-open" },
+			{ id = "bosquejo", label = "Open in Bosquejo", detail = compact_path(fav.path), icon = "layers" },
+			{ id = "shell", label = "Open Shell Tab", detail = compact_path(fav.path), icon = "terminal" },
+			{ id = "remove", label = "Remove from Favorites", detail = compact_path(fav.path), icon = "trash" },
+		}
+	else
+		items = {
+			{ id = "files", label = "Open in Files", detail = compact_path(fav.path), icon = "folder-open" },
+			{ id = "bosquejo", label = "Open in Bosquejo", detail = compact_path(fav.path), icon = "layers" },
+			{ id = "shell", label = "Open Shell Tab", detail = compact_path(fav.path), icon = "terminal" },
+			{ id = "copy", label = "Copy path", detail = os_path, icon = "copy" },
+			{ id = "rename", label = "Rename alias…", detail = label, icon = "pen" },
+			{ id = "top", label = "Move to top", detail = "Pin first in Places and pickers", icon = "arrow-up" },
+			{ id = "remove", label = "Remove from Favorites", detail = compact_path(fav.path), icon = "trash" },
+		}
+	end
+	cx:pick({
+		items = items,
+		placeholder = if manage_mode then (label .. " — Manage…") else (label .. " — Open in…"),
+		icon = "compass",
+		action = "Run",
+	}):next(function(picked: PickItem?, _err: string?, cx2: WindowCx?)
+		if picked == nil or cx2 == nil then
+			return
+		end
+		local act = if type(picked.id) == "string" then picked.id else ""
+		if act == "files" then
+			open_in_files(cx2, fav.path)
+		elseif act == "bosquejo" then
+			open_or_focus_bosquejo(cx2, fav.path)
+		elseif act == "shell" then
+			open_favorite_shell(cx2, fav.path)
+		elseif act == "copy" then
+			cx2:copy(os_path)
+			cx2:toast("info", "Copied path", os_path)
+		elseif act == "rename" then
+			prompt_rename_favorite(cx2, fav.path)
+		elseif act == "top" then
+			move_favorite_to_top(cx2, fav.path)
+		elseif act == "remove" then
+			remove_favorite_folder(cx2, fav.path)
+		end
+	end)
+end
+
+local function open_manage_favorites_picker(cx: WindowCx, current_dir: string?)
+	favorites_cache = load_favorites()
+	local cur_dir = normalize_fav_path(current_dir)
+	if cur_dir == "" then
+		cur_dir = normalize_fav_path(resolve_cwd(cx))
+	end
+	if cur_dir == "" then
+		cur_dir = active_dir_cache
+	end
+	local items: { PickItem } = {}
+	if cur_dir ~= "" and find_fav_index(favorites_cache, cur_dir) == nil then
+		items[#items + 1] = {
+			id = "__add_current__",
+			label = "Add current folder…",
+			detail = compact_path(cur_dir),
+			icon = "folder-plus",
+			group = "Add",
+		}
+	end
+	items[#items + 1] = {
+		id = "__add_path__",
+		label = "Add folder by path…",
+		detail = "Enter an absolute local folder path",
+		icon = "folder-plus",
+		group = "Add",
+	}
+	for _, fav in ipairs(favorites_cache) do
+		items[#items + 1] = {
+			id = "__fav__:" .. fav.path,
+			label = fav_display_label(fav),
+			detail = compact_path(fav.path),
+			icon = "sparkle",
+			group = "Favorites",
+			current = if cur_dir ~= "" and same_fav_path(fav.path, cur_dir) then true else nil,
+		}
+	end
+	cx:pick({
+		items = items,
+		placeholder = "Manage favorite folders…",
+		icon = "compass",
+		action = "Select",
+	}):next(function(picked: PickItem?, _err: string?, cx2: WindowCx?)
+		if picked == nil or cx2 == nil then
+			return
+		end
+		local picked_id = if type(picked.id) == "string" then picked.id else ""
+		if picked_id == "__add_current__" then
+			add_favorite_folder(cx2, cur_dir)
+		elseif picked_id == "__add_path__" then
+			prompt_add_favorite_by_path(cx2, nil)
+		elseif picked_id:sub(1, 8) == "__fav__:" then
+			local target_path = picked_id:sub(9)
+			local list = load_favorites()
+			local idx = find_fav_index(list, target_path)
+			local fav: FavoriteFolder = if idx ~= nil then list[idx] else { path = target_path }
+			open_favorite_actions_picker(cx2, fav, true)
+		end
+	end)
+end
+
+local function open_favorites_launcher_picker(cx: WindowCx)
+	favorites_cache = load_favorites()
+	local cur_dir = normalize_fav_path(resolve_cwd(cx))
+	if cur_dir == "" then
+		cur_dir = active_dir_cache
+	end
+	local items: { PickItem } = {}
+	for _, fav in ipairs(favorites_cache) do
+		items[#items + 1] = {
+			id = "__fav__:" .. fav.path,
+			label = fav_display_label(fav),
+			detail = compact_path(fav.path),
+			icon = "sparkle",
+			group = "Favorites",
+			current = if cur_dir ~= "" and same_fav_path(fav.path, cur_dir) then true else nil,
+		}
+	end
+	if cur_dir ~= "" then
+		local is_fav = find_fav_index(favorites_cache, cur_dir) ~= nil
+		items[#items + 1] = {
+			id = "__toggle_current__",
+			label = if is_fav
+				then ('Remove "' .. basename_of(cur_dir) .. '" from Favorites')
+				else ('Add "' .. basename_of(cur_dir) .. '" to Favorites'),
+			detail = compact_path(cur_dir),
+			icon = if is_fav then "sparkle" else "folder-plus",
+			group = "Current folder",
+		}
+	end
+	if #favorites_cache == 0 then
+		items[#items + 1] = {
+			id = "__add_path__",
+			label = "Add folder by path…",
+			detail = "Enter an absolute local folder path",
+			icon = "folder-plus",
+			group = "Actions",
+		}
+	end
+	items[#items + 1] = {
+		id = "__manage__",
+		label = "Manage favorite folders…",
+		detail = "Add path, rename alias, reorder, or remove",
+		icon = "compass",
+		group = "Actions",
+	}
+	cx:pick({
+		items = items,
+		placeholder = "Favorite folders…",
+		icon = "compass",
+		action = "Select",
+	}):next(function(picked: PickItem?, _err: string?, cx2: WindowCx?)
+		if picked == nil or cx2 == nil then
+			return
+		end
+		local picked_id = if type(picked.id) == "string" then picked.id else ""
+		if picked_id:sub(1, 8) == "__fav__:" then
+			local target_path = picked_id:sub(9)
+			local list = load_favorites()
+			local idx = find_fav_index(list, target_path)
+			local fav: FavoriteFolder = if idx ~= nil then list[idx] else { path = target_path }
+			open_favorite_actions_picker(cx2, fav, false)
+		elseif picked_id == "__toggle_current__" then
+			toggle_favorite_folder(cx2, cur_dir, nil)
+		elseif picked_id == "__add_path__" then
+			prompt_add_favorite_by_path(cx2, nil)
+		elseif picked_id == "__manage__" then
+			open_manage_favorites_picker(cx2, cur_dir)
+		end
 	end)
 end
 
@@ -534,6 +1179,43 @@ tern.command({
 	run = open_drawer_style_picker,
 })
 
+tern.command({
+	id = "favorites",
+	title = "Bosquejo: Favorite Folders…",
+	icon = "compass",
+	group = "Bosquejo",
+	keys = { "ctrl+alt+p" },
+	run = open_favorites_launcher_picker,
+})
+
+tern.command({
+	id = "toggle-favorite",
+	title = "Bosquejo: Toggle Favorite Current Folder",
+	icon = "sparkle",
+	group = "Bosquejo",
+	run = function(cx: WindowCx)
+		if not is_local_host(cx, nil) then
+			cx:toast("error", "Bosquejo only supports local folders")
+			return
+		end
+		local cur_dir = resolve_cwd(cx)
+		if cur_dir == "" then
+			cur_dir = active_dir_cache
+		end
+		toggle_favorite_folder(cx, cur_dir, nil)
+	end,
+})
+
+tern.command({
+	id = "manage-favorites",
+	title = "Bosquejo: Manage Favorite Folders…",
+	icon = "compass",
+	group = "Bosquejo",
+	run = function(cx: WindowCx)
+		open_manage_favorites_picker(cx, resolve_cwd(cx))
+	end,
+})
+
 tern.files.button({
 	id = "bosquejo-open",
 	title = "Open in Bosquejo",
@@ -552,6 +1234,209 @@ tern.files.button({
 	end,
 })
 
+tern.files.button({
+	id = "bosquejo-favorites",
+	title = "Favorite folders",
+	icon = "sparkle",
+	run = function(files: FilesInfo, cx: WindowCx)
+		if not is_local_host(cx, files.host) then
+			cx:toast("error", "Bosquejo only supports local folders")
+			return
+		end
+		favorites_cache = load_favorites()
+		local root = trim(files.root)
+		local items: { PickItem } = {}
+		if root ~= "" then
+			local is_fav = find_fav_index(favorites_cache, root) ~= nil
+			items[#items + 1] = {
+				id = "__toggle_current__",
+				label = if is_fav
+					then ('Remove "' .. basename_of(root) .. '" from Favorites')
+					else ('Add "' .. basename_of(root) .. '" to Favorites'),
+				detail = compact_path(root),
+				icon = if is_fav then "sparkle" else "folder-plus",
+				group = "Current folder",
+			}
+		end
+		for _, fav in ipairs(favorites_cache) do
+			items[#items + 1] = {
+				id = "__fav__:" .. fav.path,
+				label = fav_display_label(fav),
+				detail = compact_path(fav.path),
+				icon = "sparkle",
+				group = "Favorites",
+				current = if root ~= "" and same_fav_path(fav.path, root) then true else nil,
+			}
+		end
+		items[#items + 1] = {
+			id = "__manage__",
+			label = "Manage favorite folders…",
+			detail = "Add path, rename alias, reorder, or remove",
+			icon = "compass",
+			group = "Actions",
+		}
+		cx:pick({
+			items = items,
+			placeholder = "Favorite folders…",
+			icon = "sparkle",
+			action = "Open",
+		}):next(function(picked: PickItem?, _err: string?, cx2: WindowCx?)
+			if picked == nil or cx2 == nil then
+				return
+			end
+			local picked_id = if type(picked.id) == "string" then picked.id else ""
+			if picked_id == "__toggle_current__" then
+				toggle_favorite_folder(cx2, root, files.host)
+			elseif picked_id:sub(1, 8) == "__fav__:" then
+				open_in_files(cx2, picked_id:sub(9))
+			elseif picked_id == "__manage__" then
+				open_manage_favorites_picker(cx2, root)
+			end
+		end)
+	end,
+})
+
+tern.chrome.widget("places", {
+	name = "Places",
+	description = "Favorite folders for Files, Shell, and Bosquejo",
+	icon = "compass",
+	render = function(pane: StatusPaneInfo?): WidgetView?
+		local cur_raw = ""
+		if pane ~= nil and type(pane.cwd) == "string" and trim(pane.cwd) ~= "" then
+			cur_raw = pane.cwd
+		elseif pane ~= nil then
+			cur_raw = resolve_pane_dir(pane)
+		end
+		if cur_raw == "" then
+			cur_raw = active_dir_cache
+		end
+		local cur_dir = normalize_fav_path(cur_raw)
+		local rows: { WidgetCardRow } = {}
+		if cur_dir ~= "" then
+			local cur_is_fav = find_fav_index(favorites_cache, cur_dir) ~= nil
+			local cur_base = basename_of(cur_dir)
+			if cur_base == "" then
+				cur_base = cur_dir
+			end
+			rows[#rows + 1] = {
+				id = "current",
+				label = "Current",
+				text = clamp_text(cur_base, 120),
+				actions = {
+					{
+						id = if cur_is_fav then "unfavorite" else "favorite",
+						label = if cur_is_fav then "Unfavorite" else "Favorite",
+						selected = cur_is_fav,
+					},
+				},
+			}
+		else
+			rows[#rows + 1] = {
+				id = "current",
+				label = "Current",
+				text = "No local folder focused",
+				tone = "muted",
+			}
+		end
+
+		local count = #favorites_cache
+		rows[#rows + 1] = {
+			heading = true,
+			text = "Favorites",
+			label = if count > 0 then tostring(count) else nil,
+		}
+
+		if count == 0 then
+			rows[#rows + 1] = {
+				id = "empty",
+				text = "No favorite folders yet",
+				tone = "muted",
+			}
+		else
+			local cap = math.min(count, MAX_WIDGET_FAVORITES)
+			for i = 1, cap do
+				local fav = favorites_cache[i]
+				local row_text = clamp_text(compact_path(fav.path), 140)
+				if row_text == "" then
+					row_text = clamp_text(fav.path, 140)
+				end
+				rows[#rows + 1] = {
+					id = "fav:" .. tostring(i),
+					label = clamp_text(fav_display_label(fav), 80),
+					text = row_text,
+					tone = if cur_dir ~= "" and same_fav_path(fav.path, cur_dir) then "accent" else nil,
+					actions = {
+						{ id = "files", label = "Files" },
+						{ id = "shell", label = "Shell" },
+						{ id = "bosquejo", label = "Bosquejo" },
+					},
+				}
+			end
+			if count > MAX_WIDGET_FAVORITES then
+				rows[#rows + 1] = {
+					id = "more",
+					text = "+" .. tostring(count - MAX_WIDGET_FAVORITES) .. " more in palette",
+					tone = "muted",
+				}
+			end
+		end
+
+		rows[#rows + 1] = {
+			id = "manage",
+			text = "Manage favorite folders",
+			actions = {
+				{ id = "open-manage", label = "Manage…" },
+			},
+		}
+
+		return {
+			text = if count > 0 then ("Places " .. tostring(count)) else "Places",
+			icon = "compass",
+			card = rows,
+		}
+	end,
+})
+
+tern.on("widget_action", function(ev: any, cx: WindowCx): boolean?
+	if type(ev) ~= "table" or ev.widget ~= "places" then
+		return nil
+	end
+	if ev.row == "current" then
+		if ev.act == "favorite" or ev.act == "unfavorite" then
+			local cur_dir = resolve_cwd(cx)
+			if cur_dir == "" then
+				cur_dir = active_dir_cache
+			end
+			toggle_favorite_folder(cx, cur_dir, nil)
+		end
+		return true
+	end
+	if ev.row == "manage" then
+		if ev.act == "open-manage" then
+			open_manage_favorites_picker(cx, resolve_cwd(cx))
+		end
+		return true
+	end
+	local idx_str = if type(ev.row) == "string" then ev.row:match("^fav:(%d+)$") else nil
+	if idx_str ~= nil then
+		local idx = tonumber(idx_str)
+		local fav = if idx ~= nil then favorites_cache[idx] else nil
+		if fav == nil then
+			pcall(tern.chrome.refresh)
+			return true
+		end
+		if ev.act == "files" then
+			open_in_files(cx, fav.path)
+		elseif ev.act == "shell" then
+			open_favorite_shell(cx, fav.path)
+		elseif ev.act == "bosquejo" then
+			open_or_focus_bosquejo(cx, fav.path)
+		end
+		return true
+	end
+	return true
+end)
+
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	if link.url:sub(1, #LINK_SCHEME) ~= LINK_SCHEME then
 		return nil
@@ -567,16 +1452,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			cx:open(path, how)
 		end
 	elseif op == "open_terminal" then
-		local dir = trim(data.dir)
-		local spec: TabSpec = if dir ~= "" then { cwd = dir } else {}
-		local ok, tab_id, err = pcall(function()
-			return cx.layout:tab(spec)
-		end)
-		if not ok then
-			cx:toast("error", "Could not open terminal", tostring(tab_id):sub(1, 200))
-		elseif not tab_id then
-			cx:toast("error", "Could not open terminal", tostring(err or "unknown error"):sub(1, 200))
-		end
+		open_terminal_tab(cx, trim(data.dir))
 	elseif op == "prompt_rename" then
 		local rel_path = if type(data.rel_path) == "string" then data.rel_path else ""
 		if rel_path == "" then
@@ -653,15 +1529,17 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			send_block_action(cx2, pane_id, "apply-create-dir", encoded)
 		end)
 	elseif op == "pick_folder" then
+		favorites_cache = load_favorites()
 		local dirs = if type(data.dirs) == "table" then data.dirs else {}
 		local parents = if type(data.parents) == "table" then data.parents else {}
+		local root_path = trim(data.root)
 		local root_name = trim(data.root_name)
 		if root_name == "" then
 			root_name = "root"
 		end
 		local current = if type(data.current) == "string" then data.current else nil
 		local items: { PickItem } = {}
-		local function append_dir_item(entry: any)
+		local function append_dir_item(entry: any, group_name: string)
 			local dpath = entry.path
 			local label = if dpath == "" then (root_name .. " (root)") else dpath
 			local parts: { string } = {}
@@ -677,13 +1555,24 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				label = label,
 				detail = if #parts > 0 then table.concat(parts, " · ") else nil,
 				icon = "folder",
+				group = group_name,
 				current = if current ~= nil then dpath == current else nil,
 			}
 		end
 		for _, entry in ipairs(dirs) do
 			if type(entry) == "table" and entry.path == "" then
-				append_dir_item(entry)
+				append_dir_item(entry, "Current")
 			end
+		end
+		for _, fav in ipairs(favorites_cache) do
+			items[#items + 1] = {
+				id = "__root__:" .. fav.path,
+				label = fav_display_label(fav),
+				detail = compact_path(fav.path),
+				icon = "sparkle",
+				group = "Favorites",
+				current = if root_path ~= "" and same_fav_path(fav.path, root_path) then true else nil,
+			}
 		end
 		for _, p in ipairs(parents) do
 			if type(p) == "table" and type(p.path) == "string" and p.path ~= "" then
@@ -694,18 +1583,22 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 					label = string.rep("../", up):sub(1, -2) .. "  " .. pname,
 					detail = "Parent folder · " .. p.path,
 					icon = "arrow-left",
+					group = "Parent folders",
 				}
 			end
 		end
 		for _, entry in ipairs(dirs) do
 			if type(entry) == "table" and type(entry.path) == "string" and entry.path ~= "" then
-				append_dir_item(entry)
+				append_dir_item(entry, "Folders")
 			end
 		end
-		if #items == 0 then
-			cx:toast("info", "Bosquejo", "No folders available.")
-			return { handled = true }
-		end
+		items[#items + 1] = {
+			id = "__manage_favorites__",
+			label = "Manage favorite folders…",
+			detail = "Add, rename, reorder, or remove",
+			icon = "compass",
+			group = "Actions",
+		}
 		cx:pick({
 			items = items,
 			placeholder = "Jump to folder…",
@@ -716,12 +1609,20 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				return
 			end
 			local picked_id = if type(picked.id) == "string" then picked.id else ""
-			if picked_id:sub(1, 9) == "__root__:" then
+			if picked_id == "__manage_favorites__" then
+				open_manage_favorites_picker(cx2, root_path)
+			elseif picked_id:sub(1, 9) == "__root__:" then
 				send_block_action(cx2, pane_id, "set-root", picked_id:sub(10))
 			else
 				send_block_action(cx2, pane_id, "drill-to", picked_id)
 			end
 		end)
+	elseif op == "toggle_favorite" then
+		toggle_favorite_folder(cx, trim(data.path), nil)
+	elseif op == "manage_favorites" then
+		open_manage_favorites_picker(cx, trim(data.path))
+	elseif op == "open_in_files" then
+		open_in_files(cx, trim(data.path))
 	elseif op == "prompt_root" then
 		local current_root = if type(data.root) == "string" then data.root else ""
 		cx:prompt({
@@ -756,6 +1657,14 @@ tern.on("command_finished", function(_ev: any, _cx: WindowCx)
 	schedule_auto_refresh(nil, "command")
 end)
 
+tern.on("window_start", function(cx: WindowCx)
+	local dir = normalize_fav_path(resolve_cwd(cx))
+	if dir ~= "" and fav_path_key(dir) ~= fav_path_key(active_dir_cache) then
+		active_dir_cache = dir
+		pcall(tern.chrome.refresh)
+	end
+end)
+
 tern.on("focus", function(ev: FocusEvent, cx: WindowCx)
 	if ev == nil or type(ev.pane) ~= "number" then
 		return
@@ -764,10 +1673,17 @@ tern.on("focus", function(ev: FocusEvent, cx: WindowCx)
 	if info == nil then
 		return
 	end
+	local dir = resolve_pane_dir(info)
+	if dir ~= "" then
+		local norm = normalize_fav_path(dir)
+		if norm ~= "" and fav_path_key(norm) ~= fav_path_key(active_dir_cache) then
+			active_dir_cache = norm
+			pcall(tern.chrome.refresh)
+		end
+	end
 	if info.block == KIND then
 		schedule_auto_refresh(ev.pane, "focus")
 	elseif type(ev.tab) == "number" then
-		local dir = resolve_pane_dir(info)
 		if dir ~= "" then
 			schedule_follow(ev.tab, dir)
 		end
@@ -779,7 +1695,7 @@ tern.on("cwd", function(ev: CwdEvent, cx: WindowCx)
 		return
 	end
 	local info = cx.session:pane(ev.pane)
-	if info == nil or info.focused ~= true or info.block == KIND or type(info.tab) ~= "number" then
+	if info == nil or info.focused ~= true then
 		return
 	end
 	local dir = trim(ev.path)
@@ -787,7 +1703,14 @@ tern.on("cwd", function(ev: CwdEvent, cx: WindowCx)
 		dir = resolve_pane_dir(info)
 	end
 	if dir ~= "" then
-		schedule_follow(info.tab, dir)
+		local norm = normalize_fav_path(dir)
+		if norm ~= "" and fav_path_key(norm) ~= fav_path_key(active_dir_cache) then
+			active_dir_cache = norm
+			pcall(tern.chrome.refresh)
+		end
+		if info.block ~= KIND and type(info.tab) == "number" then
+			schedule_follow(info.tab, dir)
+		end
 	end
 end)
 
