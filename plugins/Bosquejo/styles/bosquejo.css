@@ -126,6 +126,11 @@
 	padding: 4px 10px 16px 2px;
 }
 
+.sf-main[data-surface='plugin.bosquejo.explorer'] .sf-split-body > [data-role~='bq.left'] {
+	box-sizing: border-box;
+	min-height: 100%;
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.shell'] > [data-role~='bq.left'] {
 	flex: 1 1 0;
 	overflow-y: auto;
@@ -218,6 +223,12 @@
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-compact {
 	contain-intrinsic-size: auto 115px;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-cut {
+	opacity: 0.6;
+	border-style: dashed;
+	border-color: var(--l3);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-grid.bq-grid-manual.sf-drag > .bq-card {

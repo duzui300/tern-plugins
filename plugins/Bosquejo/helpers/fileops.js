@@ -690,6 +690,48 @@ function handleCreateEntry(args, isDir) {
   });
 }
 
+function entryExists(absPath) {
+  try {
+    fs.lstatSync(absPath);
+    return true;
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return false;
+    }
+    fail(`Cannot check destination: ${err.message}`);
+  }
+}
+
+function chooseCopyDestName(destDirReal, baseName, isDir) {
+  if (!entryExists(path.join(destDirReal, baseName))) {
+    return baseName;
+  }
+
+  let stem = baseName;
+  let ext = "";
+  if (!isDir) {
+    const dotIdx = baseName.lastIndexOf(".");
+    if (dotIdx > 0) {
+      stem = baseName.slice(0, dotIdx);
+      ext = baseName.slice(dotIdx);
+    }
+  }
+
+  const first = `${stem} copy${ext}`;
+  if (!entryExists(path.join(destDirReal, first))) {
+    return first;
+  }
+
+  for (let n = 2; n <= 999; n++) {
+    const candidate = `${stem} copy ${n}${ext}`;
+    if (!entryExists(path.join(destDirReal, candidate))) {
+      return candidate;
+    }
+  }
+
+  fail("Too many copies exist in destination folder");
+}
+
 function handleMove(args) {
   const rootReal = resolveRoot(args[0]);
   const target = resolveContainedTarget(rootReal, args[1], {
@@ -697,35 +739,27 @@ function handleMove(args) {
     followSymlink: false,
   });
   const destDir = resolveContainedDir(rootReal, args[2]);
+  const isDir = target.lstat.isDirectory();
 
-  if (target.lstat.isDirectory()) {
-    fail("Only files can be moved");
+  if (isDir && isInsideOrEqual(target.targetReal, destDir.dirReal)) {
+    fail("Cannot move a folder into itself");
   }
 
-  const fileName = path.basename(target.absCandidate);
-  const sourceAbs = path.join(target.parentReal, fileName);
-  const destAbs = path.join(destDir.dirReal, fileName);
+  const entryName = path.basename(target.absCandidate);
+  const sourceAbs = path.join(target.parentReal, entryName);
+  const destAbs = path.join(destDir.dirReal, entryName);
 
   if (!isStrictlyInside(rootReal, destAbs)) {
     fail("Destination escapes root directory");
   }
 
-  const newRelPath = destDir.relDir ? `${destDir.relDir}/${fileName}` : fileName;
+  const newRelPath = destDir.relDir ? `${destDir.relDir}/${entryName}` : entryName;
 
   if (isSamePath(sourceAbs, destAbs)) {
-    fail("File is already in that folder");
+    fail("Item is already in that folder");
   }
 
-  let destExists = false;
-  try {
-    fs.lstatSync(destAbs);
-    destExists = true;
-  } catch (err) {
-    if (err.code !== "ENOENT") {
-      fail(`Cannot check destination: ${err.message}`);
-    }
-  }
-  if (destExists) {
+  if (entryExists(destAbs)) {
     fail(`Destination already exists: ${newRelPath}`);
   }
 
@@ -736,10 +770,19 @@ function handleMove(args) {
       try {
         if (target.lstat.isSymbolicLink()) {
           fs.symlinkSync(fs.readlinkSync(sourceAbs), destAbs);
+          fs.unlinkSync(sourceAbs);
+        } else if (isDir) {
+          fs.cpSync(sourceAbs, destAbs, {
+            recursive: true,
+            force: false,
+            errorOnExist: true,
+            verbatimSymlinks: true,
+          });
+          fs.rmSync(sourceAbs, { recursive: true, force: false });
         } else {
           fs.copyFileSync(sourceAbs, destAbs, fs.constants.COPYFILE_EXCL);
+          fs.unlinkSync(sourceAbs);
         }
-        fs.unlinkSync(sourceAbs);
       } catch (copyErr) {
         fail(`Move failed: ${copyErr.message}`);
       }
@@ -751,7 +794,79 @@ function handleMove(args) {
   ok({
     oldPath: target.relPath,
     newPath: newRelPath,
-    isDir: false,
+    isDir,
+  });
+}
+
+function handleCopy(args) {
+  const rootReal = resolveRoot(args[0]);
+  const target = resolveContainedTarget(rootReal, args[1], {
+    forbidGit: true,
+    followSymlink: false,
+  });
+  const destDir = resolveContainedDir(rootReal, args[2]);
+  const isDir = target.lstat.isDirectory();
+  const isSymlink = target.lstat.isSymbolicLink();
+
+  if (isDir && isInsideOrEqual(target.targetReal, destDir.dirReal)) {
+    fail("Cannot copy a folder into itself");
+  }
+
+  const entryName = path.basename(target.absCandidate);
+  const sourceAbs = path.join(target.parentReal, entryName);
+
+  if (isSymlink) {
+    let linkTargetReal;
+    try {
+      linkTargetReal = fs.realpathSync(sourceAbs);
+    } catch {
+      fail("Cannot copy broken or unreadable symlink");
+    }
+    if (!isStrictlyInside(rootReal, linkTargetReal)) {
+      fail("Cannot copy symlink pointing outside root");
+    }
+    if (
+      toPosix(path.relative(rootReal, linkTargetReal))
+        .split("/")
+        .some((s) => s.toLowerCase() === ".git")
+    ) {
+      fail("Refusing operation inside .git");
+    }
+  }
+
+  const destName = chooseCopyDestName(destDir.dirReal, entryName, isDir);
+  const destAbs = path.join(destDir.dirReal, destName);
+
+  if (!isStrictlyInside(rootReal, destAbs)) {
+    fail("Destination escapes root directory");
+  }
+
+  const newRelPath = destDir.relDir ? `${destDir.relDir}/${destName}` : destName;
+
+  try {
+    if (isSymlink) {
+      fs.symlinkSync(fs.readlinkSync(sourceAbs), destAbs);
+    } else if (isDir) {
+      fs.cpSync(sourceAbs, destAbs, {
+        recursive: true,
+        force: false,
+        errorOnExist: true,
+        verbatimSymlinks: true,
+        filter: (src) => path.basename(src).toLowerCase() !== ".git",
+      });
+    } else if (target.lstat.isFile()) {
+      fs.copyFileSync(sourceAbs, destAbs, fs.constants.COPYFILE_EXCL);
+    } else {
+      fail("Only files and folders can be copied");
+    }
+  } catch (err) {
+    fail(`Copy failed: ${err.message}`);
+  }
+
+  ok({
+    sourcePath: target.relPath,
+    newPath: newRelPath,
+    isDir,
   });
 }
 
@@ -772,6 +887,8 @@ function main() {
     handleCreateEntry(rest, true);
   } else if (subcommand === "move") {
     handleMove(rest);
+  } else if (subcommand === "copy") {
+    handleCopy(rest);
   } else {
     fail(`Unknown subcommand: ${subcommand || "(none)"}`);
   }
