@@ -3020,6 +3020,15 @@ local function build_comp_bar(comp: { [string]: number }?): Node?
 	return ui.node("row", { key = "comp", role = "bq.comp-bar" }, segs)
 end
 
+local function is_dir_cut(state: any, rel_path: string): boolean
+	return rel_path ~= ""
+		and state.clipboard ~= nil
+		and state.clipboard.op == "cut"
+		and state.clipboard.is_dir == true
+		and same_root(state.clipboard.root, state.root)
+		and state.clipboard.rel_path == rel_path
+end
+
 local function build_file_row(state: any, file: FileEntry, key_prefix: string): Node
 	local selected = state.selected_path == file.path
 	local is_cut = state.clipboard ~= nil
@@ -3211,13 +3220,18 @@ local function build_sub_block(state: any, snapshot: Snapshot, parent_node: DirN
 				ui.span(gc_title),
 				ui.span(" " .. tostring(gc_node.totalFiles), "muted mono"),
 			})
+			local chip_class = gc_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip"
+			if is_dir_cut(state, gc_node.path) then
+				chip_class = chip_class .. " bq-chip-cut"
+			end
 			chips[#chips + 1] = ui.el("div", {
 				key = "gc:" .. gc_node.path,
-				class = gc_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip",
+				class = chip_class,
 				role = "bq.chip",
 				title = gc_node.path .. " (" .. pluralize(gc_node.totalFiles, "file") .. ")",
 				actions = {
 					click = "drill=" .. gc_node.path,
+					menu = folder_context_menu(state, gc_node),
 				},
 			}, chip_kids)
 		end
@@ -3248,7 +3262,6 @@ local function build_sub_block(state: any, snapshot: Snapshot, parent_node: DirN
 		title = snode.path,
 		actions = {
 			click = "drill=" .. snode.path,
-			menu = folder_context_menu(state, snode),
 		},
 	}, main_kids)
 
@@ -3259,8 +3272,11 @@ local function build_sub_block(state: any, snapshot: Snapshot, parent_node: DirN
 
 	return ui.el("div", {
 		key = "sub:" .. snode.path,
-		class = "bq-sub",
+		class = is_dir_cut(state, snode.path) and "bq-sub bq-sub-cut" or "bq-sub",
 		role = "bq.sub",
+		actions = {
+			menu = folder_context_menu(state, snode),
+		},
 	}, body_kids)
 end
 
@@ -3306,7 +3322,8 @@ local function build_card_shell(
 	comp: { [string]: number }?,
 	body_kids: { Node },
 	compact: boolean?,
-	is_cut: boolean?
+	is_cut: boolean?,
+	card_menu: { any }?
 ): Node
 	local card_kids: { Node } = { header }
 	local comp_bar = build_comp_bar(comp)
@@ -3325,6 +3342,7 @@ local function build_card_shell(
 		key = card_key,
 		class = cls,
 		role = "bq.card",
+		actions = card_menu and { menu = card_menu } or nil,
 	}, card_kids)
 end
 
@@ -3338,6 +3356,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		for _, f in ipairs(card.files) do
 			if f.git then dirty_direct += 1 end
 		end
+		local card_menu = folder_context_menu(state, node, card.key, collapsed)
 		local header = build_card_header(
 			{
 				ui.el("span", { key = "leaf", class = "bq-seg-leaf", text = "Current folder" }),
@@ -3349,7 +3368,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			dirty_direct,
 			1,
 			nil,
-			folder_context_menu(state, node, card.key, collapsed),
+			nil,
 			node.path ~= "" and node.path or snapshot.root
 		)
 		if collapsed then
@@ -3366,20 +3385,17 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 					"accent"
 				)
 			end
-			return build_card_shell("card:" .. card.key, dirty_direct > 0, header, files_composition(card.files), body_kids, true)
+			return build_card_shell("card:" .. card.key, dirty_direct > 0, header, files_composition(card.files), body_kids, true, nil, card_menu)
 		end
 		local body_kids = build_file_rows_body(state, card.files, "cf", LEAF_CLAMP, card.key, card.unclamped, "more file")
-		return build_card_shell("card:" .. card.key, dirty_direct > 0, header, files_composition(card.files), body_kids)
+		return build_card_shell("card:" .. card.key, dirty_direct > 0, header, files_composition(card.files), body_kids, false, nil, card_menu)
 	end
 
 	local col = card.col :: CollapsedDir
 	local cnode = col.node
 	local allow_manual_move = state.sort_by == "manual" and not is_filtered_mode(state)
-	local is_dir_cut = state.clipboard ~= nil
-		and state.clipboard.op == "cut"
-		and state.clipboard.is_dir
-		and same_root(state.clipboard.root, state.root)
-		and state.clipboard.rel_path == cnode.path
+	local cut = is_dir_cut(state, cnode.path)
+	local card_menu = folder_context_menu(state, cnode, card.key, collapsed, allow_manual_move)
 
 	if card.card_kind == "nonleaf" then
 		local subtitle = pluralize(#cnode.childPaths, "module") .. " · " .. pluralize(math.max(1, cnode.depth), "level")
@@ -3396,7 +3412,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			cnode.dirtyCount,
 			#col.segs,
 			"drill=" .. cnode.path,
-			folder_context_menu(state, cnode, card.key, collapsed, allow_manual_move),
+			nil,
 			cnode.path
 		)
 		local sub_cols = collect_sorted_sub_cols(state, snapshot, cnode.childPaths)
@@ -3416,12 +3432,19 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 					ui.span(sub_title),
 					ui.span(" " .. tostring(sub_node.totalFiles), "muted mono"),
 				})
+				local chip_class = sub_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip"
+				if is_dir_cut(state, sub_node.path) then
+					chip_class = chip_class .. " bq-chip-cut"
+				end
 				chips[#chips + 1] = ui.el("div", {
 					key = "cc:" .. sub_node.path,
-					class = sub_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip",
+					class = chip_class,
 					role = "bq.chip",
 					title = sub_node.path .. " (" .. pluralize(sub_node.totalFiles, "file") .. ")",
-					actions = { click = "drill=" .. sub_node.path },
+					actions = {
+						click = "drill=" .. sub_node.path,
+						menu = folder_context_menu(state, sub_node),
+					},
 				}, chip_kids)
 			end
 			if #sub_cols > COMPACT_CHIP_CLAMP then
@@ -3450,7 +3473,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			end
 			label = label .. " ▾"
 			body_kids[#body_kids + 1] = build_expand_button("cexp", "toggle-card-collapse=" .. card.key, label, "accent")
-			return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, true, is_dir_cut)
+			return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, true, cut, card_menu)
 		end
 
 		local body_kids: { Node } = {}
@@ -3480,7 +3503,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			body_kids[#body_kids + 1] = build_expand_button("exp", "expand-card=" .. cnode.path, label, "accent")
 		end
 
-		return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, false, is_dir_cut)
+		return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, false, cut, card_menu)
 	end
 
 	local leaf_sub = #card.files == 0 and "Empty folder" or pluralize(#card.files, "file")
@@ -3497,7 +3520,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		cnode.dirtyCount,
 		#col.segs,
 		"drill=" .. cnode.path,
-		folder_context_menu(state, cnode, card.key, collapsed, allow_manual_move),
+		nil,
 		cnode.path
 	)
 	if collapsed then
@@ -3514,7 +3537,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 				"accent"
 			)
 		end
-		return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, true, is_dir_cut)
+		return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, true, cut, card_menu)
 	end
 	local body_kids: { Node }
 	if #card.files == 0 then
@@ -3527,7 +3550,7 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		body_kids = build_file_rows_body(state, card.files, "lf", LEAF_CLAMP, cnode.path, false, "more file")
 	end
 
-	return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, false, is_dir_cut)
+	return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, false, cut, card_menu)
 end
 
 local function build_search_card(state: any, snapshot: Snapshot, grp: SearchCard): Node
@@ -3535,6 +3558,7 @@ local function build_search_card(state: any, snapshot: Snapshot, grp: SearchCard
 	local pdir = grp.dir ~= "" and parent_dir(grp.dir) or ""
 	local sub = pdir ~= "" and (pdir .. " · " .. pluralize(#grp.files, "match", "matches")) or pluralize(#grp.files, "match", "matches")
 	local node = snapshot.nodes[grp.dir]
+	local card_menu = node and folder_context_menu(state, node) or nil
 	local ekey = "search:" .. grp.dir
 	local header = build_card_header(
 		{ ui.el("span", { key = "leaf", class = "bq-seg-leaf", text = dir_label }) },
@@ -3543,11 +3567,20 @@ local function build_search_card(state: any, snapshot: Snapshot, grp: SearchCard
 		grp.dirty_hits,
 		1,
 		"drill-clear=" .. grp.dir,
-		node and folder_context_menu(state, node) or nil,
+		nil,
 		grp.dir ~= "" and grp.dir or snapshot.root
 	)
 	local body_kids = build_file_rows_body(state, grp.files, "sf", SEARCH_ROW_CLAMP, ekey, false, "more match", "more matches")
-	return build_card_shell("scard:" .. (grp.dir == "" and "__root__" or grp.dir), grp.dirty_hits > 0, header, files_composition(grp.files), body_kids)
+	return build_card_shell(
+		"scard:" .. (grp.dir == "" and "__root__" or grp.dir),
+		grp.dirty_hits > 0,
+		header,
+		files_composition(grp.files),
+		body_kids,
+		false,
+		is_dir_cut(state, grp.dir),
+		card_menu
+	)
 end
 
 local function build_settings_menu_items(state: any): { any }

@@ -225,7 +225,9 @@
 	contain-intrinsic-size: auto 115px;
 }
 
-.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-cut {
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card.bq-card-cut,
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-sub.bq-sub-cut,
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chip.bq-chip-cut {
 	opacity: 0.6;
 	border-style: dashed;
 	border-color: var(--l3);
