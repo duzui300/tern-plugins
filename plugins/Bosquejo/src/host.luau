@@ -4564,6 +4564,7 @@ local function build_topbar(state: any): Node
 	local total_files = snap and snap.totalFiles or 0
 	local total_dirty = snap and snap.totalDirty or 0
 
+	local root_menu = if snap and snap.nodes[""] then folder_context_menu(state, snap.nodes[""]) else current_dir_context_menu(state, "")
 	local left_kids: { Node } = {
 		ui.node("icon", { key = "repo-ico", name = "layers", tone = "accent" }),
 		ui.button(root_name, {
@@ -4572,7 +4573,7 @@ local function build_topbar(state: any): Node
 			size = "sm",
 			variant = "quiet",
 			title = state.root .. " (click or press o to change root directory)",
-			actions = { click = "prompt-root" },
+			actions = { click = "prompt-root", menu = root_menu },
 		}),
 		ui.badge(pluralize(total_files, "file"), "neutral"),
 	}
@@ -4665,12 +4666,13 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 	local crumbs: { Node } = {}
 
 	local at_root = drill_path == "" and not is_filtered_mode(state)
+	local root_menu = if snap and snap.nodes[""] then folder_context_menu(state, snap.nodes[""]) else current_dir_context_menu(state, "")
 	crumbs[#crumbs + 1] = ui.button(root_name, {
 		key = "crumb-root",
 		icon = "folder",
 		size = "sm",
 		variant = at_root and "default" or "quiet",
-		actions = { click = "drill=" },
+		actions = { click = "drill=", menu = root_menu },
 	})
 
 	if snap and drill_path ~= "" then
@@ -4687,6 +4689,8 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 
 			local parent_node = snap.nodes[parent_path]
 			local siblings = parent_node and parent_node.childPaths or {}
+			local target_node = snap.nodes[target]
+			local seg_menu = if target_node then folder_context_menu(state, target_node) else nil
 
 			if #siblings > 1 then
 				local menu_items: { any } = {}
@@ -4720,12 +4724,13 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 				crumbs[#crumbs + 1] = ui.node("buttons", {
 					key = "crumb-split-" .. tostring(i),
 					variant = "split",
+					actions = seg_menu and { menu = seg_menu } or nil,
 				}, {
 					ui.button(seg, {
 						key = "seg",
 						size = "sm",
 						variant = is_last and "default" or "quiet",
-						actions = { click = "drill=" .. target },
+						actions = { click = "drill=" .. target, menu = seg_menu },
 					}),
 					ui.node("menu", {
 						key = "crumb-" .. tostring(i),
@@ -4741,7 +4746,7 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 					key = "crumb-seg-" .. tostring(i),
 					size = "sm",
 					variant = is_last and "default" or "quiet",
-					actions = { click = "drill=" .. target },
+					actions = { click = "drill=" .. target, menu = seg_menu },
 				})
 			end
 
@@ -4805,6 +4810,7 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 		align = "center",
 		gap = "sm",
 		wrap = true,
+		actions = { menu = current_dir_context_menu(state, drill_path) },
 	}, {
 		ui.node("row", { key = "nav", role = "bq.nav", gap = "xs", align = "center", wrap = true }, crumbs),
 		ui.node("row", { key = "nav-end", gap = "xs", align = "center" }, right_kids),
