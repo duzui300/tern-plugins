@@ -1,13 +1,7 @@
 --!strict
 
 local KIND = "flowboard.board"
-local BOARD_NAMES = { "TODO.md", "TASKS.md", "BOARD.md", "KANBAN.md" }
-local BOARD_NAME_SET: { [string]: boolean } = {
-	["todo.md"] = true,
-	["tasks.md"] = true,
-	["board.md"] = true,
-	["kanban.md"] = true,
-}
+local POPUP_MOUNT_ID = "flowboard-popup"
 
 type SummaryCard = {
 	id: number,
@@ -40,6 +34,38 @@ type BoardSummary = {
 	top_cards: { SummaryCard }?,
 }
 
+type PopupCard = {
+	id: string,
+	lane: string,
+	text: string,
+	done: boolean,
+	due: string?,
+	due_tone: string?,
+	tags: { string },
+}
+
+type PopupLane = {
+	title: string,
+	done: boolean,
+	open: number,
+	total: number,
+	cards: { PopupCard },
+}
+
+type PopupModel = {
+	bound: boolean,
+	loading: boolean,
+	path: string?,
+	name: string?,
+	dir: string?,
+	open: number,
+	done: number,
+	overdue: number,
+	due_today: number,
+	error: string?,
+	lanes: { PopupLane },
+}
+
 local SYNC_INTERVAL_MS = 1500
 local INSPECT_DELAY_MS = 250
 
@@ -48,7 +74,11 @@ local pane_paths: { [number]: string } = {}
 local sync_timer: TimerHandle? = nil
 local pending_inspect_timer: TimerHandle? = nil
 local pending_inspect_pane: number? = nil
-local last_summary_sig: string = ""
+local last_summary_sig = ""
+
+local popup_open = false
+local popup_model_cache: PopupModel? = nil
+local popup_card_map: { [string]: PopupCard } = {}
 
 local function trim(text: string): string
 	return (text:match("^%s*(.-)%s*$")) or ""
@@ -95,6 +125,46 @@ local function truncate(text: string, limit: number): string
 	end
 	local stop = utf8.offset(text, limit - 2)
 	return (if stop then text:sub(1, stop - 1) else text) .. "..."
+end
+
+local function char_visual_width(cp: number): number
+	return if cp >= 0x1100 then 2 else 1
+end
+
+local function clamp_visual(text: string, max_cols: number): string
+	if max_cols <= 0 then
+		return ""
+	end
+	local ok, total = pcall(function()
+		local w = 0
+		for _, cp in utf8.codes(text) do
+			w += char_visual_width(cp)
+		end
+		return w
+	end)
+	if not ok or type(total) ~= "number" then
+		return truncate(text, max_cols)
+	end
+	if total <= max_cols then
+		return text
+	end
+	if max_cols == 1 then
+		return "…"
+	end
+	local budget = max_cols - 1
+	local cols = 0
+	local cut_byte = 0
+	for pos, cp in utf8.codes(text) do
+		local w = char_visual_width(cp)
+		if cols + w > budget then
+			break
+		end
+		cols += w
+		local next_pos = utf8.offset(text, 2, pos)
+		cut_byte = if next_pos then (next_pos - 1) else #text
+	end
+	local head = text:sub(1, cut_byte):gsub("%s+$", "")
+	return head .. "…"
 end
 
 local function join(directory: string, name: string): string
@@ -157,6 +227,57 @@ local function normalize_path(path: string): string
 	return clean_display_path(path):gsub("\\", "/"):lower()
 end
 
+local function expand_user_path(raw: string): string
+	local cleaned = trim(raw)
+	if cleaned == "~" or cleaned:sub(1, 2) == "~/" or cleaned:sub(1, 2) == "~\\" then
+		local home = tern.getenv("HOME") or tern.getenv("USERPROFILE")
+		if home and home ~= "" then
+			if cleaned == "~" then
+				return home
+			end
+			return join(home, cleaned:sub(3))
+		end
+	end
+	return cleaned
+end
+
+local function shorten_dir(dir: string): string
+	local display = clean_display_path(dir)
+	if display == "" then
+		return ""
+	end
+	local home = tern.getenv("HOME") or tern.getenv("USERPROFILE")
+	if home and home ~= "" then
+		local norm_dir = normalize_path(display)
+		local norm_home = normalize_path(home):gsub("/+$", "")
+		if norm_home ~= "" then
+			if norm_dir == norm_home then
+				return "~"
+			elseif norm_dir:sub(1, #norm_home + 1) == norm_home .. "/" then
+				return "~" .. display:sub(#home + 1)
+			end
+		end
+	end
+	return display
+end
+
+local function read_bound_board(): string?
+	local ok, val = pcall(tern.kv.get, "bound_board")
+	if not ok or type(val) ~= "table" or type(val.path) ~= "string" then
+		return nil
+	end
+	local path = trim(val.path)
+	return if path ~= "" then path else nil
+end
+
+local function write_bound_board(path: string?)
+	if path == nil or trim(path) == "" then
+		pcall(tern.kv.set, "bound_board", nil)
+	else
+		pcall(tern.kv.set, "bound_board", { path = trim(path) })
+	end
+end
+
 local function display_board_name(summary: BoardSummary): string
 	if summary.name and summary.name ~= "" then
 		return clean_display_path(summary.name)
@@ -173,7 +294,9 @@ local function read_summary(): BoardSummary?
 end
 
 local function today_iso(): string?
-	local ok, result = pcall(os.date, "%Y-%m-%d")
+	local ok, result = pcall(function(): any
+		return os.date("%Y-%m-%d")
+	end)
 	if ok and type(result) == "string" and result:match("^%d%d%d%d%-%d%d%-%d%d$") then
 		return result
 	end
@@ -207,6 +330,146 @@ local function summary_signature(summary: BoardSummary): string
 		.. ":" .. tostring(summary.open or 0)
 		.. ":" .. tostring(summary.done or 0)
 		.. ":" .. summary.path
+end
+
+local function push_popup_model(model: PopupModel)
+	if not popup_open then
+		return
+	end
+	local ok = pcall(tern.ui.update, POPUP_MOUNT_ID, model)
+	if not ok then
+		popup_open = false
+	end
+end
+
+local function build_popup_model_from_snapshot(snap: BoardSnapshot): (PopupModel, { [string]: PopupCard })
+	local lanes: { PopupLane } = {}
+	local card_map: { [string]: PopupCard } = {}
+	local open_count, done_count, overdue_count, due_today_count = 0, 0, 0, 0
+
+	for _, lane in ipairs(snap.lanes or {}) do
+		local title = lane.title or "Untitled"
+		local lane_cards: { PopupCard } = {}
+		local lane_open = 0
+		for _, card in ipairs(lane.cards or {}) do
+			local done = card.done == true
+			local due = card.due
+			local due_tone = compute_due_tone(due, done)
+			if done then
+				done_count += 1
+			else
+				open_count += 1
+				lane_open += 1
+				if due_tone == "error" then
+					overdue_count += 1
+				elseif due_tone == "warning" then
+					due_today_count += 1
+				end
+			end
+			local pcard: PopupCard = {
+				id = card.id,
+				lane = title,
+				text = card.text,
+				done = done,
+				due = due,
+				due_tone = due_tone,
+				tags = tern.json.array(card.tags or {}),
+			}
+			table.insert(lane_cards, pcard)
+			card_map[card.id] = pcard
+		end
+		table.insert(lanes, {
+			title = title,
+			done = lane.complete == true,
+			open = lane_open,
+			total = #lane_cards + (lane.more or 0),
+			cards = tern.json.array(lane_cards),
+		})
+	end
+
+	local display_path = clean_display_path(snap.path)
+	local model: PopupModel = {
+		bound = true,
+		loading = false,
+		path = snap.path,
+		name = basename(display_path),
+		dir = shorten_dir(dirname(display_path)),
+		open = if type(snap.open) == "number" then snap.open else open_count,
+		done = if type(snap.done) == "number" then snap.done else done_count,
+		overdue = overdue_count,
+		due_today = due_today_count,
+		error = nil,
+		lanes = tern.json.array(lanes),
+	}
+	return model, card_map
+end
+
+local function build_unbound_popup_model(): PopupModel
+	return {
+		bound = false,
+		loading = false,
+		path = nil,
+		name = nil,
+		dir = nil,
+		open = 0,
+		done = 0,
+		overdue = 0,
+		due_today = 0,
+		error = nil,
+		lanes = tern.json.array({}),
+	}
+end
+
+local function build_initial_popup_model(bound_path: string?): PopupModel
+	if bound_path == nil then
+		return build_unbound_popup_model()
+	end
+	local norm_bound = normalize_path(bound_path)
+	if popup_model_cache ~= nil and popup_model_cache.path ~= nil and normalize_path(popup_model_cache.path) == norm_bound then
+		return {
+			bound = true,
+			loading = true,
+			path = popup_model_cache.path,
+			name = popup_model_cache.name,
+			dir = popup_model_cache.dir,
+			open = popup_model_cache.open,
+			done = popup_model_cache.done,
+			overdue = popup_model_cache.overdue,
+			due_today = popup_model_cache.due_today,
+			error = nil,
+			lanes = popup_model_cache.lanes,
+		}
+	end
+	local summary = read_summary()
+	local display_path = clean_display_path(bound_path)
+	if summary ~= nil and normalize_path(summary.path) == norm_bound then
+		return {
+			bound = true,
+			loading = true,
+			path = bound_path,
+			name = display_board_name(summary),
+			dir = shorten_dir(summary.dir or dirname(display_path)),
+			open = summary.open or 0,
+			done = summary.done or 0,
+			overdue = summary.overdue or 0,
+			due_today = summary.due_today or 0,
+			error = nil,
+			lanes = tern.json.array({}),
+		}
+	end
+	return {
+		bound = true,
+		loading = true,
+		path = bound_path,
+		name = basename(display_path),
+		dir = shorten_dir(dirname(display_path)),
+		open = 0,
+		done = 0,
+		overdue = 0,
+		due_today = 0,
+		error = nil,
+		lanes = tern.json.array({}),
+	}
 end
 
 local function publish_summary_from_snapshot(snap: BoardSnapshot, pane_id: number?)
@@ -296,16 +559,108 @@ local function publish_summary_from_snapshot(snap: BoardSnapshot, pane_id: numbe
 	last_summary_sig = summary_signature(next_summary)
 end
 
-local function refresh_summary_from_board(cx: WindowCx, board_path: string, on_done: (() -> ())?)
-	cx.board:read(board_path, { rows = 500 }):next(function(snap, err, _cx_after)
-		if not err and snap then
-			publish_summary_from_snapshot(snap, nil)
+local function publish_empty_summary(board_path: string, pane_id: number?)
+	local prev = read_summary()
+	local prev_seq = if prev and type(prev.seq) == "number" then prev.seq else 0
+	local seq = math.max(math.floor(tern.now()), prev_seq + 1)
+	local ok_time, now = pcall(os.time)
+	local display_path = clean_display_path(board_path)
+	local next_summary: BoardSummary = {
+		pane = pane_id,
+		seq = seq,
+		path = board_path,
+		name = basename(display_path),
+		dir = dirname(display_path),
+		open = 0,
+		done = 0,
+		overdue = 0,
+		due_today = 0,
+		updated_at = if ok_time then now else 0,
+		lanes = tern.json.array({}),
+		top_cards = tern.json.array({}),
+	}
+	pcall(tern.kv.set, "board_summary", next_summary)
+	last_summary_sig = summary_signature(next_summary)
+end
+
+local function find_flowboard_pane_for_path(cx: WindowCx?, target_path: string): number?
+	if cx == nil then
+		return nil
+	end
+	local norm = normalize_path(target_path)
+	for pane_id, known in pane_paths do
+		if normalize_path(known) == norm then
+			local info = cx.session:pane(pane_id)
+			if info and info.block == KIND then
+				return info.pane
+			end
+		end
+	end
+	local summary = read_summary()
+	if summary and normalize_path(summary.path) == norm and type(summary.pane) == "number" then
+		local info = cx.session:pane(summary.pane)
+		if info and info.block == KIND then
+			pane_paths[info.pane] = summary.path
+			return info.pane
+		end
+	end
+	for _, pane in cx.session:panes() do
+		if pane.block == KIND and pane.path and normalize_path(pane.path) == norm then
+			pane_paths[pane.pane] = pane.path
+			return pane.pane
+		end
+	end
+	return nil
+end
+
+local function refresh_summary_from_board(cx: WindowCx, board_path: string, on_done: ((cx_after: WindowCx?) -> ())?)
+	cx.board:read(board_path, { rows = 500 }):next(function(snap, err, cx_after)
+		local current_bound = read_bound_board()
+		local still_bound = current_bound == nil or normalize_path(current_bound) == normalize_path(board_path)
+		if still_bound then
+			if not err and snap then
+				publish_summary_from_snapshot(snap, find_flowboard_pane_for_path(cx_after, board_path))
+				local model, card_map = build_popup_model_from_snapshot(snap)
+				popup_model_cache = model
+				popup_card_map = card_map
+				push_popup_model(model)
+			elseif err then
+				local display_path = clean_display_path(board_path)
+				local existing = read_summary()
+				if existing == nil or normalize_path(existing.path) ~= normalize_path(board_path) then
+					publish_empty_summary(board_path, find_flowboard_pane_for_path(cx_after, board_path))
+				end
+				push_popup_model({
+					bound = true,
+					loading = false,
+					path = board_path,
+					name = basename(display_path),
+					dir = shorten_dir(dirname(display_path)),
+					open = 0,
+					done = 0,
+					overdue = 0,
+					due_today = 0,
+					error = tostring(err),
+					lanes = tern.json.array({}),
+				})
+			end
 		end
 		tern.chrome.refresh()
 		if on_done then
-			on_done()
+			on_done(cx_after)
 		end
 	end)
+end
+
+local function ensure_bound_summary(cx: WindowCx)
+	local bound_path = read_bound_board()
+	if bound_path == nil then
+		return
+	end
+	local summary = read_summary()
+	if summary == nil or normalize_path(summary.path) ~= normalize_path(bound_path) then
+		refresh_summary_from_board(cx, bound_path, nil)
+	end
 end
 
 local function url_decode(text: string): string
@@ -354,6 +709,13 @@ local function cancel_pending_inspect()
 	pending_inspect_pane = nil
 end
 
+local function close_popup()
+	if popup_open then
+		popup_open = false
+		pcall(tern.ui.unmount, POPUP_MOUNT_ID)
+	end
+end
+
 local schedule_sync: () -> ()
 
 local function sync_once(cx: WindowCx?)
@@ -389,6 +751,12 @@ local function sync_once(cx: WindowCx?)
 		if sig ~= last_summary_sig then
 			last_summary_sig = sig
 			tern.chrome.refresh()
+			if popup_open then
+				local bound_path = read_bound_board()
+				if bound_path ~= nil then
+					refresh_summary_from_board(cx, bound_path, nil)
+				end
+			end
 		end
 	end
 	if has_board_panes() then
@@ -431,12 +799,16 @@ end
 
 tern.on("window_start", function(cx: WindowCx)
 	scan_panes(cx)
+	ensure_bound_summary(cx)
 end)
 
--- window_start does not rerun after a plugin reload; catch panes that survived it.
+-- window_start does not rerun after a plugin reload; catch surviving panes and sync bound summary.
 tern.timer(1000, function(cx)
-	if cx and not has_board_panes() then
-		scan_panes(cx)
+	if cx then
+		if not has_board_panes() then
+			scan_panes(cx)
+		end
+		ensure_bound_summary(cx)
 	end
 end)
 
@@ -466,11 +838,13 @@ tern.on("focus", function(ev: FocusEvent, cx: WindowCx)
 		schedule_sync()
 		tern.chrome.refresh()
 	end
+	ensure_bound_summary(cx)
 end)
 
 tern.on("unload", function()
 	stop_sync()
 	cancel_pending_inspect()
+	close_popup()
 end)
 
 local function notify_board_panes(cx: WindowCx, act: string, value: any?)
@@ -481,63 +855,6 @@ local function notify_board_panes(cx: WindowCx, act: string, value: any?)
 			end)
 		end
 	end
-end
-
-local function find_summary_flowboard_pane(cx: WindowCx, summary: BoardSummary): number?
-	local pane_id = summary.pane
-	if type(pane_id) ~= "number" then
-		return nil
-	end
-	local info = cx.session:pane(pane_id)
-	if info and info.block == KIND then
-		return info.pane
-	end
-	return nil
-end
-
-local function has_matching_flowboard_pane(cx: WindowCx, target_path: string): boolean
-	local summary = read_summary()
-	if summary == nil or normalize_path(summary.path) ~= normalize_path(target_path) then
-		return false
-	end
-	return find_summary_flowboard_pane(cx, summary) ~= nil
-end
-
-local function is_local_host(cx: WindowCx, host_name: string?): boolean
-	local ok_cur, cur = pcall(function()
-		return cx.hosts:current()
-	end)
-	local current_is_local = ok_cur and cur ~= nil and cur.kind == "local"
-	if host_name == nil or host_name == "" then
-		return current_is_local
-	end
-	if host_name:lower() == "local" then
-		return true
-	end
-	local ok_list, list = pcall(function()
-		return cx.hosts:list()
-	end)
-	if ok_list and type(list) == "table" then
-		for _, host in ipairs(list) do
-			if host.name == host_name then
-				return host.kind == "local"
-			end
-		end
-	end
-	return false
-end
-
-local function is_within_dir(norm_cwd: string, bdir: string): boolean
-	if bdir == "" then
-		return false
-	end
-	if bdir == norm_cwd then
-		return true
-	end
-	if norm_cwd:sub(1, #bdir) ~= bdir then
-		return false
-	end
-	return bdir:sub(-1) == "/" or norm_cwd:sub(#bdir + 1, #bdir + 1) == "/"
 end
 
 local function open_path(cx: WindowCx, path: string, how: How): number?
@@ -552,152 +869,209 @@ local function open_path(cx: WindowCx, path: string, how: How): number?
 	return pane
 end
 
-local function board_title_name(title: string?): string?
-	if title == nil or title == "" then
+local function open_bound_path(cx: WindowCx, bound_path: string, how: How): number?
+	if how == "beside" then
+		local existing = find_flowboard_pane_for_path(cx, bound_path)
+		if existing ~= nil then
+			cx.layout:focus(existing)
+			return existing
+		end
+	end
+	return open_path(cx, bound_path, how)
+end
+
+local function find_matching_summary_card_id(
+	summary: BoardSummary,
+	needle_lane: string,
+	needle_raw: string,
+	needle_text: string
+): number?
+	local cards = summary.top_cards
+	if cards == nil then
 		return nil
 	end
-	local name = title:match("^(.-)%s·%sFlow Board$")
-	if name and name ~= "" then
-		return name
+	for _, c in ipairs(cards) do
+		local c_raw = c.raw_text or c.text
+		if c.lane == needle_lane and (c_raw == needle_raw or c.text == needle_text) then
+			return c.id
+		end
+	end
+	for _, c in ipairs(cards) do
+		local c_raw = c.raw_text or c.text
+		if c_raw == needle_raw or c.text == needle_text then
+			return c.id
+		end
 	end
 	return nil
 end
 
-local function pick_best_board(
-	boards: { { path: string, pane: number?, open: boolean } },
-	focused_cwd: string?,
-	summary: BoardSummary?
-): string?
-	if focused_cwd and focused_cwd ~= "" then
-		local norm_cwd = normalize_path(focused_cwd)
-		for _, b in ipairs(boards) do
-			local bdir = normalize_path(dirname(b.path))
-			if is_within_dir(norm_cwd, bdir) then
-				return b.path
+local function schedule_deferred_inspect(pane_id: number, card: SummaryCard, had_live_pane: boolean)
+	cancel_pending_inspect()
+	local fallback_id: string? = if had_live_pane then tostring(card.id) else nil
+	local needle_lane = card.lane
+	local needle_raw = card.raw_text or card.text
+	local needle_text = card.text
+	pending_inspect_pane = pane_id
+	pending_inspect_timer = tern.timer(INSPECT_DELAY_MS, function(timer_cx: WindowCx?)
+		pending_inspect_timer = nil
+		pending_inspect_pane = nil
+		if timer_cx == nil then
+			return
+		end
+		local info = timer_cx.session:pane(pane_id)
+		if info == nil or info.block ~= KIND then
+			return
+		end
+		local target_id: string? = fallback_id
+		local latest = read_summary()
+		if latest and latest.pane == pane_id then
+			local matched = find_matching_summary_card_id(latest, needle_lane, needle_raw, needle_text)
+			if matched ~= nil then
+				target_id = tostring(matched)
 			end
 		end
-	end
-	for _, b in ipairs(boards) do
-		if b.open then
-			return b.path
+		if target_id ~= nil then
+			pcall(function()
+				timer_cx.session:event(pane_id, { ev = "action", act = "inspect_card", value = target_id })
+			end)
 		end
-	end
-	if #boards > 0 then
-		return boards[1].path
-	end
-	if summary and summary.path ~= "" then
-		return summary.path
-	end
-	return nil
-end
-
-local function open_board(cx: WindowCx, how: How)
-	local focused = cx.session:focused()
-	local info = focused and cx.session:pane(focused)
-	local summary = read_summary()
-
-	if info and info.kind == "board" and info.path and info.path ~= "" then
-		open_path(cx, info.path, how)
-		return
-	end
-
-	local focused_flowboard_pane: number? = nil
-	local focused_board_name: string? = nil
-	if info and info.block == KIND then
-		if how ~= "tab" then
-			cx.layout:focus(info.pane)
-			return
-		end
-		if info.path and info.path ~= "" then
-			open_path(cx, info.path, how)
-			return
-		end
-		if summary and summary.pane == info.pane and summary.path ~= "" then
-			pane_paths[info.pane] = summary.path
-			open_path(cx, summary.path, how)
-			return
-		end
-		local known_path = pane_paths[info.pane]
-		if known_path and known_path ~= "" then
-			open_path(cx, known_path, how)
-			return
-		end
-		focused_flowboard_pane = info.pane
-		focused_board_name = board_title_name(info.title)
-	end
-
-	local focused_cwd = info and info.cwd
-	local focused_path = info and info.path
-	cx.board:boards():next(function(boards, _err, fresh_cx)
-		if fresh_cx == nil then
-			return
-		end
-		local list = boards or {}
-		if focused_flowboard_pane ~= nil then
-			for _, b in ipairs(list) do
-				if b.pane == focused_flowboard_pane then
-					open_path(fresh_cx, b.path, how)
-					return
-				end
-			end
-		end
-		if focused_path and focused_path ~= "" then
-			local norm = normalize_path(focused_path)
-			for _, b in ipairs(list) do
-				if normalize_path(b.path) == norm then
-					open_path(fresh_cx, b.path, how)
-					return
-				end
-			end
-		end
-		if focused_board_name ~= nil then
-			local target_name = focused_board_name:lower()
-			if focused_cwd and focused_cwd ~= "" then
-				local norm_cwd = normalize_path(focused_cwd)
-				for _, b in ipairs(list) do
-					local bdir = normalize_path(dirname(b.path))
-					if is_within_dir(norm_cwd, bdir) and basename(clean_display_path(b.path)):lower() == target_name then
-						open_path(fresh_cx, b.path, how)
-						return
-					end
-				end
-			end
-			for _, b in ipairs(list) do
-				if basename(clean_display_path(b.path)):lower() == target_name then
-					open_path(fresh_cx, b.path, how)
-					return
-				end
-			end
-		end
-		local chosen = pick_best_board(list, focused_cwd, summary)
-		if chosen then
-			open_path(fresh_cx, chosen, how)
-			return
-		end
-		if focused_cwd and focused_cwd ~= "" then
-			if is_local_host(fresh_cx, nil) then
-				for _, name in ipairs(BOARD_NAMES) do
-					local candidate = join(focused_cwd, name)
-					if tern.fs.exists(candidate) then
-						open_path(fresh_cx, candidate, how)
-						return
-					end
-				end
-			end
-			open_path(fresh_cx, join(focused_cwd, "TODO.md"), how)
-			return
-		end
-		fresh_cx:toast("info", "Flow Board", "No Markdown board found in the current workspace.")
 	end)
 end
 
-local function quick_add_flow(cx: WindowCx, preferred_path: string?)
-	local focused = cx.session:focused()
-	local info = focused and cx.session:pane(focused)
-	local focused_cwd = info and info.cwd
-	local summary = read_summary()
+local function bind_board_flow(cx: WindowCx, on_bound: ((path: string, cx: WindowCx) -> ())?)
+	local current_bound = read_bound_board()
 
+	local function apply_bound(cx_apply: WindowCx, chosen: string)
+		local path = trim(chosen)
+		if path == "" then
+			return
+		end
+		write_bound_board(path)
+		popup_model_cache = nil
+		popup_card_map = {}
+		refresh_summary_from_board(cx_apply, path, function(cx_after)
+			if cx_after == nil then
+				return
+			end
+			cx_after:toast("success", "Flow Board bound", basename(clean_display_path(path)))
+			if on_bound then
+				on_bound(path, cx_after)
+			end
+		end)
+	end
+
+	cx.board:boards():next(function(boards, _err, cx1)
+		if cx1 == nil then
+			return
+		end
+		local items: { PickItem } = {}
+		local seen: { [string]: boolean } = {}
+
+		if current_bound ~= nil then
+			local display = clean_display_path(current_bound)
+			seen[normalize_path(current_bound)] = true
+			table.insert(items, {
+				label = basename(display),
+				detail = shorten_dir(dirname(display)),
+				group = "Bound",
+				icon = "kanban",
+				current = true,
+				path = current_bound,
+			})
+		end
+
+		for _, b in ipairs(boards or {}) do
+			local norm = normalize_path(b.path)
+			if not seen[norm] then
+				seen[norm] = true
+				local display = clean_display_path(b.path)
+				table.insert(items, {
+					label = basename(display),
+					detail = shorten_dir(dirname(display)),
+					group = "Workspace boards",
+					icon = if b.open then "kanban" else "file",
+					path = b.path,
+				})
+			end
+		end
+
+		table.insert(items, {
+			id = "__custom__",
+			label = "Enter file path...",
+			detail = "Bind any Markdown TODO file (supports ~/...)",
+			group = "Other",
+			icon = "file",
+		})
+
+		if current_bound ~= nil then
+			table.insert(items, {
+				id = "__unbind__",
+				label = "Unbind current board",
+				detail = "Clear the bound TODO file",
+				group = "Other",
+				icon = "x",
+			})
+		end
+
+		cx1:pick({
+			items = items,
+			placeholder = "Choose a Markdown TODO file to bind",
+			icon = "kanban",
+			action = "bind",
+		}):next(function(picked, _pick_err, cx2)
+			if cx2 == nil or picked == nil then
+				return
+			end
+			if picked.id == "__unbind__" then
+				write_bound_board(nil)
+				pcall(tern.kv.set, "board_summary", nil)
+				last_summary_sig = ""
+				popup_model_cache = nil
+				popup_card_map = {}
+				tern.chrome.refresh()
+				push_popup_model(build_unbound_popup_model())
+				cx2:toast("info", "Flow Board", "Unbound TODO file.")
+				return
+			end
+			if picked.id == "__custom__" then
+				cx2:prompt({
+					value = current_bound or "",
+					placeholder = "Path to TODO file (e.g. ~/notes/TODO.md)",
+					icon = "file",
+					action = "bind",
+				}):next(function(raw_path, _prompt_err, cx3)
+					if cx3 == nil or raw_path == nil then
+						return
+					end
+					local expanded = expand_user_path(raw_path)
+					if expanded == "" then
+						return
+					end
+					apply_bound(cx3, expanded)
+				end)
+				return
+			end
+			if type(picked.path) == "string" and picked.path ~= "" then
+				apply_bound(cx2, picked.path)
+			end
+		end)
+	end)
+end
+
+local function open_board(cx: WindowCx, how: How)
+	local bound_path = read_bound_board()
+	if bound_path == nil then
+		bind_board_flow(cx, function(path: string, cx2: WindowCx)
+			open_bound_path(cx2, path, how)
+		end)
+		return
+	end
+	open_bound_path(cx, bound_path, how)
+end
+
+local function quick_add_flow(cx: WindowCx, preferred_path: string?)
 	local function with_board(target_path: string, cx1: WindowCx)
+		local summary = read_summary()
 		cx1.board:read(target_path):next(function(snap, err, cx2)
 			if cx2 == nil then
 				return
@@ -761,34 +1135,166 @@ local function quick_add_flow(cx: WindowCx, preferred_path: string?)
 						end
 						cx5:toast("success", "Card added", lane_title .. " · " .. clean)
 						notify_board_panes(cx5, "reload_external", nil)
-						if not has_matching_flowboard_pane(cx5, target_path) then
-							refresh_summary_from_board(cx5, target_path, nil)
-						else
-							tern.chrome.refresh()
-						end
+						refresh_summary_from_board(cx5, target_path, nil)
 					end)
 				end)
 			end)
 		end)
 	end
 
-	if preferred_path and preferred_path ~= "" then
-		with_board(preferred_path, cx)
+	local target = if preferred_path and trim(preferred_path) ~= "" then trim(preferred_path) else read_bound_board()
+	if target ~= nil then
+		with_board(target, cx)
 		return
 	end
-
-	cx.board:boards():next(function(boards, _err, cx1)
-		if cx1 == nil then
-			return
-		end
-		local list = boards or {}
-		local target = pick_best_board(list, focused_cwd, summary)
-		if target then
-			with_board(target, cx1)
-			return
-		end
-		cx1:toast("info", "Flow Board", "No Markdown task board found to add a card to.")
+	bind_board_flow(cx, function(path: string, cx2: WindowCx)
+		with_board(path, cx2)
 	end)
+end
+
+local open_popup: (cx: WindowCx) -> ()
+
+local function handle_popup_event(ev: { key: string, ev: string, value: string, [string]: any }, cx: WindowCx)
+	if ev.ev == "close" then
+		close_popup()
+		return
+	elseif ev.ev == "bind" then
+		bind_board_flow(cx, function(_path: string, cx2: WindowCx)
+			if not popup_open then
+				open_popup(cx2)
+			end
+		end)
+		return
+	elseif ev.ev == "open-full" then
+		close_popup()
+		open_board(cx, "beside")
+		return
+	elseif ev.ev == "inspect-card" then
+		local card = popup_card_map[ev.value]
+		close_popup()
+		local bound_path = read_bound_board()
+		if bound_path == nil then
+			open_board(cx, "beside")
+			return
+		end
+		local summary = read_summary()
+		local existing = find_flowboard_pane_for_path(cx, bound_path)
+		if existing ~= nil then
+			cx.layout:focus(existing)
+			if card and summary then
+				local matched = find_matching_summary_card_id(summary, card.lane, card.text, card.text)
+				if matched ~= nil then
+					pcall(function()
+						cx.session:event(existing, { ev = "action", act = "inspect_card", value = tostring(matched) })
+					end)
+				end
+			end
+		else
+			local created = open_path(cx, bound_path, "beside")
+			if created ~= nil and card ~= nil then
+				local stub: SummaryCard = {
+					id = 0,
+					lane = card.lane,
+					text = card.text,
+					raw_text = card.text,
+					due = card.due,
+					due_tone = card.due_tone,
+					tags = card.tags,
+				}
+				schedule_deferred_inspect(created, stub, false)
+			end
+		end
+		return
+	elseif ev.ev == "toggle-card" then
+		local bound_path = read_bound_board()
+		local card_id = ev.value
+		if bound_path == nil or card_id == "" then
+			return
+		end
+		local existing_card = popup_card_map[card_id]
+		local next_done = if existing_card then not existing_card.done else true
+		cx.board:check(card_id, next_done):next(function(_ok, check_err, cx2)
+			if cx2 == nil then
+				return
+			end
+			if check_err then
+				cx2:toast("error", "Flow Board", tostring(check_err))
+				refresh_summary_from_board(cx2, bound_path, nil)
+				return
+			end
+			notify_board_panes(cx2, "reload_external", nil)
+			refresh_summary_from_board(cx2, bound_path, nil)
+		end)
+		return
+	elseif ev.ev == "add-card" then
+		local bound_path = read_bound_board()
+		if bound_path == nil then
+			return
+		end
+		local lane_raw, text_raw = ev.value:match("^([^\t]*)\t(.*)$")
+		if lane_raw == nil or text_raw == nil then
+			return
+		end
+		local clean_text = trim(text_raw)
+		if clean_text == "" then
+			return
+		end
+		local target_lane = trim(lane_raw)
+		if target_lane == "" then
+			if popup_model_cache and #popup_model_cache.lanes > 0 then
+				for _, l in ipairs(popup_model_cache.lanes) do
+					if not l.done then
+						target_lane = l.title
+						break
+					end
+				end
+				if target_lane == "" then
+					target_lane = popup_model_cache.lanes[1].title
+				end
+			else
+				target_lane = "Todo"
+			end
+		end
+		cx.board:add(bound_path, { lane = target_lane, text = clean_text }):next(function(_id, add_err, cx2)
+			if cx2 == nil then
+				return
+			end
+			if add_err then
+				cx2:toast("error", "Flow Board", tostring(add_err))
+				return
+			end
+			cx2:toast("success", "Card added", target_lane .. " · " .. clean_text)
+			notify_board_panes(cx2, "reload_external", nil)
+			refresh_summary_from_board(cx2, bound_path, nil)
+		end)
+		return
+	end
+end
+
+open_popup = function(cx: WindowCx)
+	local bound_path = read_bound_board()
+	local initial_model = build_initial_popup_model(bound_path)
+	popup_open = true
+	tern.ui.mount(POPUP_MOUNT_ID, {
+		ui = "popup",
+		slot = "statusbar.popover",
+		model = initial_model,
+		event = handle_popup_event,
+		closed = function(_reason, _err, _cx_closed)
+			popup_open = false
+		end,
+	})
+	if bound_path ~= nil then
+		refresh_summary_from_board(cx, bound_path, nil)
+	end
+end
+
+local function toggle_popup(cx: WindowCx)
+	if popup_open then
+		close_popup()
+	else
+		open_popup(cx)
+	end
 end
 
 tern.command({
@@ -821,32 +1327,23 @@ tern.command({
 	end,
 })
 
-tern.files.button({
-	id = "open-board",
-	title = "Open folder's Flow Board",
+tern.command({
+	id = "bind-board",
+	title = "Flow Board: Bind TODO file...",
 	icon = "kanban",
-	run = function(files: FilesInfo, cx: WindowCx)
-		for _, sel in ipairs(files.selection or {}) do
-			local name = basename(sel):lower()
-			if BOARD_NAME_SET[name] then
-				open_path(cx, sel, "beside")
-				return
-			end
-		end
-		if files.root and files.root ~= "" then
-			if is_local_host(cx, files.host) then
-				for _, name in ipairs(BOARD_NAMES) do
-					local candidate = join(files.root, name)
-					if tern.fs.exists(candidate) then
-						open_path(cx, candidate, "beside")
-						return
-					end
-				end
-			end
-			open_path(cx, join(files.root, "TODO.md"), "beside")
-			return
-		end
-		cx:toast("info", "Flow Board", "Open a folder in Files first.")
+	group = "Flow Board",
+	run = function(cx: WindowCx)
+		bind_board_flow(cx, nil)
+	end,
+})
+
+tern.command({
+	id = "toggle-popup",
+	title = "Flow Board: Toggle popup",
+	icon = "kanban",
+	group = "Flow Board",
+	run = function(cx: WindowCx)
+		toggle_popup(cx)
 	end,
 })
 
@@ -906,19 +1403,37 @@ end)
 
 tern.chrome.widget("progress", {
 	name = "Flow Board",
-	description = "Open/done task progress and quick actions for the active board",
+	description = "Open/done task progress and quick popup for the bound TODO board",
 	icon = "kanban",
-	styles = { "text", "ring", "bar" },
+	styles = { "text", "ring", "bar" } :: { WidgetStyle },
 	render = function(_pane: StatusPaneInfo?): WidgetView?
-		local summary = read_summary()
-		if summary == nil then
-			return nil
+		local bound_path = read_bound_board()
+		if bound_path == nil then
+			return {
+				text = "Bind TODO",
+				tone = "muted",
+				command = "plugin.flowboard.toggle-popup",
+				card = {
+					{
+						id = "unbound",
+						label = "Flow Board",
+						text = "No TODO bound",
+						tone = "muted",
+						actions = {
+							{ id = "bind", label = "Bind…" },
+						},
+					},
+				},
+			}
 		end
-		local open = summary.open or 0
-		local done = summary.done or 0
+
+		local summary = read_summary()
+		local matching = summary ~= nil and normalize_path(summary.path) == normalize_path(bound_path)
+		local open = if matching and summary then (summary.open or 0) else 0
+		local done = if matching and summary then (summary.done or 0) else 0
 		local total = open + done
-		local overdue = summary.overdue or 0
-		local due_today = summary.due_today or 0
+		local overdue = if matching and summary then (summary.overdue or 0) else 0
+		local due_today = if matching and summary then (summary.due_today or 0) else 0
 		local ratio = if total > 0 then done / total else 0
 		local tone: string? = nil
 		if overdue > 0 then
@@ -929,201 +1444,169 @@ tern.chrome.widget("progress", {
 			tone = "success"
 		end
 
+		local board_name = if matching and summary
+			then display_board_name(summary)
+			else basename(clean_display_path(bound_path))
+
 		local rows: { WidgetCardRow } = {
 			{
 				id = "board",
-				label = truncate(display_board_name(summary), 40),
-				text = tostring(open) .. " open · " .. tostring(done) .. " done"
-					.. (if overdue > 0 then " · " .. tostring(overdue) .. " overdue" else ""),
+				label = clamp_visual(board_name, 14),
+				text = tostring(open) .. " open · " .. tostring(done) .. " done",
+				meter = ratio,
+				tone = if overdue > 0 then "error" else nil,
 				actions = {
-					{ id = "open", label = "Open" },
+					{ id = "popup", label = "View" },
 					{ id = "add", label = "Add" },
+					{ id = "bind", label = "Bind" },
 				},
 			},
+			{
+				heading = true,
+				text = "Next up",
+				label = if overdue > 0
+					then (tostring(overdue) .. " overdue")
+					elseif due_today > 0 then (tostring(due_today) .. " today")
+					else nil,
+			},
 		}
-		for i, card in ipairs(summary.top_cards or {}) do
-			if i > 6 then
-				break
-			end
-			local row_tone: string? = nil
-			if card.due_tone == "error" then
-				row_tone = "error"
-			elseif card.due_tone == "warning" then
-				row_tone = "warn"
-			end
-			local due_suffix = if card.due then " (" .. card.due .. ")" else ""
-			local label_text = truncate(card.lane or "", 28)
-			local row_text = truncate((if card.text and card.text ~= "" then card.text else "(empty)") .. due_suffix, 120)
+
+		local top_cards = if matching and summary and summary.top_cards then summary.top_cards else {}
+		if #top_cards == 0 then
 			table.insert(rows, {
-				id = "card:" .. tostring(i),
-				label = if label_text ~= "" then label_text else nil,
-				text = row_text,
-				tone = row_tone,
-				actions = {
-					{ id = "done", label = "Done" },
-					{ id = "open", label = "Open" },
-				},
+				id = "empty",
+				text = if total > 0 then "All tasks done" else "No open tasks",
+				tone = if total > 0 then "ok" else "muted",
 			})
+		else
+			for i = 1, math.min(5, #top_cards) do
+				local card = top_cards[i]
+				local row_tone: string? = nil
+				if card.due_tone == "error" then
+					row_tone = "error"
+				elseif card.due_tone == "warning" then
+					row_tone = "warn"
+				end
+				local label_raw = card.due or card.lane or ""
+				local label_text = clamp_visual(label_raw, 10)
+				local card_text = clamp_visual(if card.text and card.text ~= "" then card.text else "(empty)", 20)
+				table.insert(rows, {
+					id = "card:" .. tostring(i),
+					label = if label_text ~= "" then label_text else nil,
+					text = card_text,
+					tone = row_tone,
+					actions = {
+						{ id = "done", label = "Done" },
+					},
+				})
+			end
 		end
+
+		local lane_parts: { string } = {}
+		local summary_lanes: { SummaryLane } = if matching and summary and summary.lanes then summary.lanes else {}
+		for _, lane in ipairs(summary_lanes) do
+			table.insert(lane_parts, lane.title .. " " .. tostring(lane.count))
+		end
+		local lanes_text = if #lane_parts > 0 then table.concat(lane_parts, " · ") else "No lanes"
+		table.insert(rows, {
+			id = "lanes",
+			text = clamp_visual(lanes_text, 24),
+			tone = "muted",
+			actions = {
+				{ id = "open", label = "Full" },
+			},
+		})
 
 		return {
 			text = tostring(open) .. "/" .. tostring(total),
 			value = ratio,
 			tone = tone,
-			command = "plugin.flowboard.open",
+			command = "plugin.flowboard.toggle-popup",
 			card = rows,
 		}
 	end,
 })
 
-local function find_matching_summary_card_id(
-	summary: BoardSummary,
-	needle_lane: string,
-	needle_raw: string,
-	needle_text: string
-): number?
-	local cards = summary.top_cards
-	if cards == nil then
-		return nil
-	end
-	for _, c in ipairs(cards) do
-		local c_raw = c.raw_text or c.text
-		if c.lane == needle_lane and (c_raw == needle_raw or c.text == needle_text) then
-			return c.id
-		end
-	end
-	for _, c in ipairs(cards) do
-		local c_raw = c.raw_text or c.text
-		if c_raw == needle_raw or c.text == needle_text then
-			return c.id
-		end
-	end
-	return nil
-end
-
-local function schedule_deferred_inspect(pane_id: number, card: SummaryCard, had_live_pane: boolean)
-	cancel_pending_inspect()
-	local fallback_id: string? = if had_live_pane then tostring(card.id) else nil
-	local needle_lane = card.lane
-	local needle_raw = card.raw_text or card.text
-	local needle_text = card.text
-	pending_inspect_pane = pane_id
-	pending_inspect_timer = tern.timer(INSPECT_DELAY_MS, function(timer_cx: WindowCx?)
-		pending_inspect_timer = nil
-		pending_inspect_pane = nil
-		if timer_cx == nil then
-			return
-		end
-		local info = timer_cx.session:pane(pane_id)
-		if info == nil or info.block ~= KIND then
-			return
-		end
-		local target_id: string? = fallback_id
-		local latest = read_summary()
-		if latest and latest.pane == pane_id then
-			local matched = find_matching_summary_card_id(latest, needle_lane, needle_raw, needle_text)
-			if matched ~= nil then
-				target_id = tostring(matched)
-			end
-		end
-		if target_id ~= nil then
-			pcall(function()
-				timer_cx.session:event(pane_id, { ev = "action", act = "inspect_card", value = target_id })
-			end)
-		end
-	end)
-end
-
 tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	if ev.widget ~= "progress" then
 		return false
 	end
+	if ev.act == "bind" then
+		bind_board_flow(cx, nil)
+		return true
+	end
+	if ev.act == "popup" then
+		open_popup(cx)
+		return true
+	end
+	if ev.act == "add" then
+		quick_add_flow(cx, read_bound_board())
+		return true
+	end
+	if ev.act == "open" then
+		open_board(cx, "beside")
+		return true
+	end
+
+	local bound_path = read_bound_board()
 	local summary = read_summary()
-	if summary == nil then
+	if bound_path == nil or summary == nil then
 		return true
 	end
-	if ev.row == "board" then
-		if ev.act == "open" then
-			local existing = find_summary_flowboard_pane(cx, summary)
-			if existing then
-				cx.layout:focus(existing)
-			else
-				open_path(cx, summary.path, "beside")
-			end
-			return true
-		elseif ev.act == "add" then
-			quick_add_flow(cx, summary.path)
-			return true
-		end
-		return true
-	end
+
 	local idx_s = ev.row:match("^card:(%d+)$")
-	if idx_s then
+	if idx_s and ev.act == "done" then
 		local idx = tonumber(idx_s)
 		local card = idx and summary.top_cards and summary.top_cards[idx]
 		if card == nil then
 			return true
 		end
-		if ev.act == "open" then
-			local existing = find_summary_flowboard_pane(cx, summary)
-			if existing then
-				cx.layout:focus(existing)
-				cx.session:event(existing, { ev = "action", act = "inspect_card", value = tostring(card.id) })
-			else
-				local created = open_path(cx, summary.path, "beside")
-				if created ~= nil then
-					schedule_deferred_inspect(created, card, type(summary.pane) == "number")
-				end
-			end
+		local existing = find_flowboard_pane_for_path(cx, bound_path)
+		if existing ~= nil then
+			board_panes[existing] = true
+			schedule_sync()
+			cx.session:event(existing, { ev = "action", act = "complete_card", value = tostring(card.id) })
 			return true
-		elseif ev.act == "done" then
-			local existing = find_summary_flowboard_pane(cx, summary)
-			if existing then
-				board_panes[existing] = true
-				schedule_sync()
-				cx.session:event(existing, { ev = "action", act = "complete_card", value = tostring(card.id) })
-				return true
+		end
+		local needle = card.raw_text or card.text
+		cx.board:read(bound_path, { rows = 500 }):next(function(snap, err, cx2)
+			if cx2 == nil then
+				return
 			end
-			local needle = card.raw_text or card.text
-			cx.board:read(summary.path, { rows = 500 }):next(function(snap, err, cx2)
-				if cx2 == nil then
-					return
-				end
-				if err or snap == nil then
-					cx2:toast("error", "Flow Board", tostring(err or "Failed to read board"))
-					return
-				end
-				local target_id: BoardId? = nil
-				for _, lane in ipairs(snap.lanes or {}) do
-					for _, c in ipairs(lane.cards or {}) do
-						if not c.done and (c.text == needle or c.text == card.text) then
-							target_id = c.id
-							break
-						end
-					end
-					if target_id then
+			if err or snap == nil then
+				cx2:toast("error", "Flow Board", tostring(err or "Failed to read board"))
+				return
+			end
+			local target_id: BoardId? = nil
+			for _, lane in ipairs(snap.lanes or {}) do
+				for _, c in ipairs(lane.cards or {}) do
+					if not c.done and (c.text == needle or c.text == card.text) then
+						target_id = c.id
 						break
 					end
 				end
-				if target_id == nil then
-					cx2:toast("info", "Flow Board", "Card no longer found on disk.")
+				if target_id then
+					break
+				end
+			end
+			if target_id == nil then
+				cx2:toast("info", "Flow Board", "Card no longer found on disk.")
+				return
+			end
+			cx2.board:check(target_id, true):next(function(_ok, check_err, cx3)
+				if cx3 == nil then
 					return
 				end
-				cx2.board:check(target_id, true):next(function(_ok, check_err, cx3)
-					if cx3 == nil then
-						return
-					end
-					if check_err then
-						cx3:toast("error", "Flow Board", tostring(check_err))
-						return
-					end
-					cx3:toast("success", "Completed", card.text)
-					notify_board_panes(cx3, "reload_external", nil)
-					refresh_summary_from_board(cx3, summary.path, nil)
-				end)
+				if check_err then
+					cx3:toast("error", "Flow Board", tostring(check_err))
+					return
+				end
+				cx3:toast("success", "Completed", card.text)
+				notify_board_panes(cx3, "reload_external", nil)
+				refresh_summary_from_board(cx3, bound_path, nil)
 			end)
-			return true
-		end
+		end)
+		return true
 	end
 	return true
 end)
@@ -1144,7 +1627,7 @@ tern.carly.context(function(_cx: WindowCx): string?
 		.. tostring(done)
 		.. " done"
 		.. (if overdue > 0 then " (" .. tostring(overdue) .. " overdue)" else "")
-	local cards = summary.top_cards or {}
+	local cards: { SummaryCard } = summary.top_cards or {}
 	if #cards == 0 then
 		return truncate(head, 400)
 	end
@@ -1204,99 +1687,77 @@ end)
 
 tern.carly.export("quick_add", {
 	sig = "(text: string, lane: string?, path: string?) -> {ok: boolean, path: string, lane: string, id: string?}",
-	doc = "Add a card to a Markdown task board lane and refresh open Flow Board views.",
+	doc = "Add a card to the bound Markdown task board (or an explicit path) and refresh open Flow Board views.",
 }, function(text: any, lane: any, path: any, cx: WindowCx, call: ExportCall)
 	if type(text) ~= "string" or trim(text) == "" then
 		error("text must be a non-empty string")
 	end
 	local card_text = trim(text)
 	local requested_lane = if type(lane) == "string" and trim(lane) ~= "" then trim(lane) else nil
-	local requested_path = if type(path) == "string" and trim(path) ~= "" then trim(path) else nil
+	local requested_path = if type(path) == "string" and trim(path) ~= "" then trim(path) else read_bound_board()
 
-	local function add_to_board(target_path: string, fresh_cx: WindowCx)
-		local function do_add(target_lane: string, cx_add: WindowCx)
-			cx_add.board:add(target_path, { lane = target_lane, text = card_text }):next(function(card_id, add_err, cx_done)
-				if call.cancelled then
-					return
-				end
-				if add_err then
-					call:fail(tostring(add_err))
-					return
-				end
-				local function reply_ok()
-					if not call.cancelled then
-						call:reply({
-							ok = true,
-							path = target_path,
-							lane = target_lane,
-							id = card_id,
-						})
-					end
-				end
-				if cx_done then
-					notify_board_panes(cx_done, "reload_external", nil)
-					if not has_matching_flowboard_pane(cx_done, target_path) then
-						refresh_summary_from_board(cx_done, target_path, reply_ok)
-						return
-					end
-					tern.chrome.refresh()
-				end
-				reply_ok()
-			end)
-		end
+	if requested_path == nil then
+		call:fail("No bound board; bind a TODO file or pass an explicit path")
+		return call:wait(15000)
+	end
+	local target_path = requested_path
 
-		if requested_lane then
-			do_add(requested_lane, fresh_cx)
-			return
-		end
-		fresh_cx.board:read(target_path):next(function(snap, read_err, cx_read)
+	local function do_add(target_lane: string, cx_add: WindowCx)
+		cx_add.board:add(target_path, { lane = target_lane, text = card_text }):next(function(card_id, add_err, cx_done)
 			if call.cancelled then
 				return
 			end
-			if read_err or snap == nil or not snap.lanes or #snap.lanes == 0 then
-				call:fail(tostring(read_err or "Board has no lanes"))
+			if add_err then
+				call:fail(tostring(add_err))
 				return
 			end
-			local default_lane: string? = nil
-			for _, candidate in ipairs(snap.lanes) do
-				if not candidate.complete and candidate.title and candidate.title ~= "" then
-					default_lane = candidate.title
-					break
+			local function reply_ok()
+				if not call.cancelled then
+					call:reply({
+						ok = true,
+						path = target_path,
+						lane = target_lane,
+						id = card_id,
+					})
 				end
 			end
-			default_lane = default_lane or snap.lanes[1].title or "Todo"
-			if cx_read then
-				do_add(default_lane, cx_read)
-			else
-				call:fail("Window context unavailable")
+			if cx_done then
+				notify_board_panes(cx_done, "reload_external", nil)
+				refresh_summary_from_board(cx_done, target_path, function()
+					reply_ok()
+				end)
+				return
 			end
+			reply_ok()
 		end)
 	end
 
-	if requested_path then
-		add_to_board(requested_path, cx)
+	if requested_lane then
+		do_add(requested_lane, cx)
 		return call:wait(15000)
 	end
 
-	local summary = read_summary()
-	local focused = cx.session:focused()
-	local info = focused and cx.session:pane(focused)
-	local focused_cwd = info and info.cwd
-
-	cx.board:boards():next(function(boards, err, fresh_cx)
+	cx.board:read(target_path):next(function(snap, read_err, cx_read)
 		if call.cancelled then
 			return
 		end
-		if err or fresh_cx == nil then
-			call:fail(tostring(err or "Unable to list boards"))
+		if read_err or snap == nil or not snap.lanes or #snap.lanes == 0 then
+			call:fail(tostring(read_err or "Board has no lanes"))
 			return
 		end
-		local chosen = pick_best_board(boards or {}, focused_cwd, summary)
-		if not chosen then
-			call:fail("No board found; pass an explicit path")
-			return
+		local default_lane: string? = nil
+		for _, candidate in ipairs(snap.lanes) do
+			if not candidate.complete and candidate.title and candidate.title ~= "" then
+				default_lane = candidate.title
+				break
+			end
 		end
-		add_to_board(chosen, fresh_cx)
+		local chosen_lane: string = default_lane or snap.lanes[1].title or "Todo"
+		if cx_read then
+			do_add(chosen_lane, cx_read)
+		else
+			call:fail("Window context unavailable")
+		end
 	end)
 	return call:wait(15000)
 end)

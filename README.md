@@ -6,10 +6,10 @@ A small collection of plugins for [Tern](https://stencil.so/tern), Stencil's Rus
 
 | Plugin | What it does | Status |
 | --- | --- | --- |
-| [Agent Sessions](plugins/agent-sessions/README.md) | Browse local Claude Code, Antigravity, Pi, omp and Carly session histories in a native block, resume or focus live panes, Quick Resume from the palette, and tag them cleanly. | Available |
+| [Agent Sessions](plugins/agent-sessions/README.md) | Browse local Claude Code, Antigravity, Pi, omp and Carly session histories in a native block or floating status-bar popup, focus live panes, filter out subagent noise, Quick Resume from the palette, and tag them cleanly. | Available |
 | [Bosquejo](plugins/Bosquejo/README.md) | A spatial drill-down directory explorer block with nested module cards, file-type composition bars, Git priority sorting, manual drag order, in-tab Auto-Follow, native instant preview, fuzzy folder jump, rename, and two-step delete. | Available |
 | [Colab Notebook](plugins/NotebookColab/README.md) | Open, edit, and run local `.ipynb` notebooks on Google Colab via `google-colab-cli` with streaming outputs, inline plots, calm document canvas, cell-level 3-way merge, split-pane Agent Copilot handoffs, and a closed-loop CLI/MCP helper. | Available |
-| [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board with drag-and-drop lanes, balanced columns, layout animations, a docked card inspector, live disk sync, and in-place `TODO.md` editing. | Available |
+| [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board bound to a chosen TODO file with a floating status-bar popup, drag-and-drop lanes, balanced columns, layout animations, a docked card inspector, live disk sync, and in-place editing. | Available |
 | [NetEase](plugins/netease/README.md) | Now playing, cover art, lyrics drawer, play/pause, next and previous, per-app volume, Carly tools, and widget-bar controls for the NetEase Cloud Music desktop client. No login. | Available (Windows) |
 | [Todo Canvas](plugins/TodoCanvas/README.md) | An interactive 19th-century uranographic constellation atlas for Markdown TODO files with semantic links, drag-and-drop group management, Quick-Capture, and lossless two-way sync. | Available |
 

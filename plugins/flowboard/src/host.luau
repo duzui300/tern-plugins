@@ -295,13 +295,15 @@ local function undo_hint(): string
 end
 
 local function url_encode(text: string): string
-	return (text:gsub("([^%w%-%_%.%~])", function(ch: string)
+	return (text:gsub("([^%w%-_%.~])", function(ch: string)
 		return string.format("%%%02X", string.byte(ch))
 	end))
 end
 
 local function today_iso(): string?
-	local ok, result = pcall(os.date, "%Y-%m-%d")
+	local ok, result = pcall(function(): any
+		return os.date("%Y-%m-%d")
+	end)
 	if ok and type(result) == "string" and result:match("^%d%d%d%d%-%d%d%-%d%d$") then
 		return result
 	end
@@ -475,7 +477,7 @@ end
 
 local function parse_task_line(line: string): (string?, boolean?, string?)
 	local bullet, check, rest = line:match("^([%-%*%+])%s+%[([ xX])%](.*)$")
-	if not bullet then
+	if not bullet or rest == nil then
 		return nil, nil, nil
 	end
 	if rest == "" then
@@ -660,18 +662,18 @@ local function strip_meta_from_display(text: string): string
 			end
 			return prefix
 		end)
-		s = s:gsub("(%s)([Dd][Uu][Ee]:(%d%d%d%d%-%d%d%-%d%d)[%w%-]*)", function(ws: string, full: string, date_str: string)
+		s = s:gsub("(%s)([Dd][Uu][Ee]:(%d%d%d%d%-%d%d%-%d%d)[%w%-]*)", (function(ws: string, full: string, date_str: string): string
 			if #full == 14 and valid_iso_date(date_str) then
 				return ""
 			end
 			return ws .. full
-		end)
-		s = s:gsub("(%s)(@[Dd][Uu][Ee]%((%d%d%d%d%-%d%d%-%d%d)%))", function(ws: string, full: string, date_str: string)
+		end) :: any)
+		s = s:gsub("(%s)(@[Dd][Uu][Ee]%((%d%d%d%d%-%d%d%-%d%d)%))", (function(ws: string, full: string, date_str: string): string
 			if valid_iso_date(date_str) then
 				return ""
 			end
 			return ws .. full
-		end)
+		end) :: any)
 		s = s:gsub("%(\2%s*%)", "")
 		s = s:gsub("%[\2%s*%]", "")
 		s = s:gsub("\2", "")
@@ -704,7 +706,7 @@ local function strip_meta_from_display(text: string): string
 			break
 		end
 	end
-	local display = trim(table.concat(parts, ""):gsub("%s+", " "))
+	local display = trim((table.concat(parts, ""):gsub("%s+", " ")))
 	return if display == "" then text else display
 end
 
@@ -781,7 +783,7 @@ local function analyze_card(text: string, done: boolean, body: { string }): Card
 	local padded = " " .. scannable
 	local due: string? = nil
 	for full, date_str in padded:gmatch("%s([Dd][Uu][Ee]:(%d%d%d%d%-%d%d%-%d%d)[%w%-]*)") do
-		if #full == 14 and valid_iso_date(date_str) then
+		if full ~= nil and date_str ~= nil and #full == 14 and valid_iso_date(date_str) then
 			due = date_str
 			break
 		end
@@ -846,7 +848,7 @@ local function analyze_card(text: string, done: boolean, body: { string }): Card
 				table.insert(note_lines, line)
 			else
 				local check, sub_rest = line:match("^%s+[%-%*%+]%s+%[([ xX])%](.*)$")
-				if check and (sub_rest == "" or sub_rest:sub(1, 1):match("%s") ~= nil) then
+				if check and sub_rest ~= nil and (sub_rest == "" or sub_rest:sub(1, 1):match("%s") ~= nil) then
 					local is_done = check ~= " "
 					if is_done then
 						sub_done += 1
@@ -1004,7 +1006,7 @@ local function parse(text: string): Doc
 				local title = line:match("^##%s+(.-)%s*$")
 				if title then
 					flush_blanks_to_gap()
-					lane = {
+					local next_lane: Lane = {
 						id = new_lane_id(),
 						slug = lane_slug(title),
 						title = title,
@@ -1013,7 +1015,8 @@ local function parse(text: string): Doc
 						gaps = { [0] = {} },
 						heading_raw = line,
 					}
-					table.insert(doc.lanes, lane)
+					lane = next_lane
+					table.insert(doc.lanes, next_lane)
 					card_index = 0
 				elseif lane then
 					local bullet, checked, body_text = parse_task_line(line)
@@ -1264,7 +1267,24 @@ local function next_summary_seq(): number
 	return last_summary_seq
 end
 
+local function normalize_path(path: string): string
+	return clean_display_path(path):gsub("\\", "/"):lower()
+end
+
+local function read_bound_board_path(): string?
+	local ok, val = pcall(tern.kv.get, "bound_board")
+	if not ok or type(val) ~= "table" or type(val.path) ~= "string" then
+		return nil
+	end
+	local path = trim(val.path)
+	return if path ~= "" then path else nil
+end
+
 local function publish_summary(state: State)
+	local bound_path = read_bound_board_path()
+	if bound_path ~= nil and normalize_path(state.path) ~= normalize_path(bound_path) then
+		return
+	end
 	local day_ctx = get_day_context()
 	local open, done, overdue, due_today = counts(state.lanes, day_ctx)
 	local lanes_info: { any } = {}
@@ -1352,7 +1372,7 @@ local function close_modal(state: State, cx: BlockCx?)
 	if state.focus == "subtask" then
 		state.focus = nil
 		if cx then
-			cx:frame({ { "focus", tern.json.null } })
+			cx:frame({ { "focus", tern.json.null :: any } })
 		end
 	end
 end
@@ -1481,7 +1501,7 @@ local function write_board(state: State, cx: BlockCx?, force: boolean?): boolean
 			return true
 		end
 	end
-	local wrote, message = pcall(tern.fs.write, state.path, text)
+	local wrote: boolean, message: any = (pcall :: any)(tern.fs.write, state.path, text)
 	if not wrote then
 		state.error = tostring(message)
 		return false
@@ -1858,7 +1878,7 @@ local function undo(state: State, cx: BlockCx?)
 	if clear_focus then
 		state.focus = nil
 		if cx then
-			cx:frame({ { "focus", tern.json.null } })
+			cx:frame({ { "focus", tern.json.null :: any } })
 		end
 	end
 	write_board(state, cx)
@@ -1875,7 +1895,7 @@ local function redo(state: State, cx: BlockCx?)
 	if clear_focus then
 		state.focus = nil
 		if cx then
-			cx:frame({ { "focus", tern.json.null } })
+			cx:frame({ { "focus", tern.json.null :: any } })
 		end
 	end
 	write_board(state, cx)
@@ -1938,7 +1958,7 @@ local function clear_editing(state: State, cx: BlockCx?)
 	if state.focus == "editor" then
 		state.focus = nil
 		if cx then
-			cx:frame({ { "focus", tern.json.null } })
+			cx:frame({ { "focus", tern.json.null :: any } })
 		end
 	end
 end
@@ -2340,7 +2360,7 @@ local function cancel_editor(state: State, cx: BlockCx?)
 		state.focus = nil
 	end
 	if cx then
-		cx:frame({ { "focus", tern.json.null } })
+		cx:frame({ { "focus", tern.json.null :: any } })
 	end
 end
 
@@ -3164,19 +3184,19 @@ local function shortcuts_overlay(): Node
 	local card_items: { { Spans } } = {
 		{ { mk_span("Space", "key") }, "Toggle card complete" },
 		{ { mk_span("Enter", "key") }, "Edit selected card" },
-		{ { mk_span("i", "key"), " / ", mk_span("Shift+Enter", "key") }, "Toggle card inspector" },
+		{ { mk_span("i", "key"), mk_span(" / "), mk_span("Shift+Enter", "key") }, "Toggle card inspector" },
 		{ { mk_span("o", "key") }, "New card below selection" },
 		{ { mk_span("n", "key") }, "New card at bottom of lane" },
-		{ { mk_span("[", "key"), " / ", mk_span("]", "key") }, "Reorder card up or down" },
-		{ { mk_span("Shift+←", "key"), " / ", mk_span("Shift+→", "key") }, "Move card to adjacent lane" },
+		{ { mk_span("[", "key"), mk_span(" / "), mk_span("]", "key") }, "Reorder card up or down" },
+		{ { mk_span("Shift+←", "key"), mk_span(" / "), mk_span("Shift+→", "key") }, "Move card to adjacent lane" },
 		{ { mk_span("Delete", "key") }, "Delete selected card" },
 	}
 	local view_items: { { Spans } } = {
 		{ { mk_span("/", "key") }, "Focus filter (use #tag for exact tag match)" },
 		{ { mk_span("v", "key") }, "Switch Board / List view" },
 		{ { mk_span("Shift+X", "key") }, "Hide or show completed cards" },
-		{ { mk_span("Cmd+Z", "key"), " / ", mk_span("Ctrl+Z", "key") }, "Undo board change" },
-		{ { mk_span("Cmd+Shift+Z", "key"), " / ", mk_span("Ctrl+Y", "key") }, "Redo board change" },
+		{ { mk_span("Cmd+Z", "key"), mk_span(" / "), mk_span("Ctrl+Z", "key") }, "Undo board change" },
+		{ { mk_span("Cmd+Shift+Z", "key"), mk_span(" / "), mk_span("Ctrl+Y", "key") }, "Redo board change" },
 		{ { mk_span("?", "key") }, "Show keyboard shortcuts" },
 	}
 	return mk_node("overlay", {
@@ -3443,27 +3463,27 @@ end
 local function edit_key(state: State, target: string, key: Key, cx: BlockCx): boolean
 	if target == "editor" and state.editing == nil then
 		state.focus = nil
-		cx:frame({ { "focus", tern.json.null } })
+		cx:frame({ { "focus", tern.json.null :: any } })
 		return true
 	end
 	if target == "subtask" and state.modal.kind ~= "inspector" then
 		state.focus = nil
-		cx:frame({ { "focus", tern.json.null } })
+		cx:frame({ { "focus", tern.json.null :: any } })
 		return true
 	end
 
 	if key.name == "enter" then
 		if target == "editor" then
 			commit_editor(state, cx)
-			cx:frame({ { "focus", tern.json.null } })
+			cx:frame({ { "focus", tern.json.null :: any } })
 		elseif target == "subtask" then
 			if not add_subtask_from_draft(state, cx) then
 				state.focus = nil
-				cx:frame({ { "focus", tern.json.null } })
+				cx:frame({ { "focus", tern.json.null :: any } })
 			end
 		else
 			state.focus = nil
-			cx:frame({ { "focus", tern.json.null } })
+			cx:frame({ { "focus", tern.json.null :: any } })
 		end
 		return true
 	end
@@ -3473,7 +3493,7 @@ local function edit_key(state: State, target: string, key: Key, cx: BlockCx): bo
 			cancel_editor(state, cx)
 		else
 			state.focus = nil
-			cx:frame({ { "focus", tern.json.null } })
+			cx:frame({ { "focus", tern.json.null :: any } })
 		end
 		return true
 	end
@@ -3500,7 +3520,7 @@ local function edit_key(state: State, target: string, key: Key, cx: BlockCx): bo
 		else
 			state.focus = nil
 		end
-		cx:frame({ { "focus", tern.json.null } })
+		cx:frame({ { "focus", tern.json.null :: any } })
 		return true
 	end
 
@@ -4018,7 +4038,11 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		if lane_id then
 			local _, lane = find_lane_by_id(state, lane_id)
 			if lane then
-				state.folded[tostring(lane.id)] = if state.folded[tostring(lane.id)] == true then nil else true
+				if state.folded[tostring(lane.id)] == true then
+					state.folded[tostring(lane.id)] = nil
+				else
+					state.folded[tostring(lane.id)] = true
+				end
 			end
 		end
 		return
@@ -4340,12 +4364,13 @@ local function matches_char(key: Key, ch: string): boolean
 end
 
 tern.block.define("board", {
-	features = { "edit", "undo" },
+	features = { "edit", "undo" } :: { "edit" | "undo" | "send" },
 	font = "sans",
 
 	init = function(cx: BlockCx, args: { string }, saved: any): State
+		local bound_path = read_bound_board_path()
 		local saved_path = if type(saved) == "table" and type(saved.path) == "string" then saved.path else nil
-		local path, path_err = resolve_board_path(cx, args[1] or saved_path)
+		local path, path_err = resolve_board_path(cx, args[1] or bound_path or saved_path)
 		local doc: Doc? = nil
 		local text: string? = nil
 		local err: string? = path_err
@@ -4353,9 +4378,7 @@ tern.block.define("board", {
 		if path_err == nil then
 			doc, text, err, missing = read_board(path)
 		end
-		if doc == nil then
-			doc = { lanes = {}, preamble = {}, newline = "\n", final_newline = true }
-		end
+		local loaded_doc: Doc = doc or { lanes = {}, preamble = {}, newline = "\n", final_newline = true }
 		local saved_view: "board" | "list" = "board"
 		local saved_hide_done = false
 		local saved_folded: { [string]: boolean } = {}
@@ -4377,10 +4400,10 @@ tern.block.define("board", {
 		local state: State = {
 			pane = cx.pane,
 			path = path,
-			lanes = doc.lanes,
-			preamble = doc.preamble,
-			newline = doc.newline,
-			final_newline = doc.final_newline,
+			lanes = loaded_doc.lanes,
+			preamble = loaded_doc.preamble,
+			newline = loaded_doc.newline,
+			final_newline = loaded_doc.final_newline,
 			file_missing = missing,
 			disk_text = text,
 			disk_hash = if text then tern.sha256(text) else nil,
@@ -4588,15 +4611,15 @@ tern.block.define("board", {
 			local act = tostring(event.act or "")
 			if state.focus == "filter" and act ~= "clear" and act ~= "viewport" and act ~= "reload_external" then
 				state.focus = nil
-				cx:frame({ { "focus", tern.json.null } })
+				cx:frame({ { "focus", tern.json.null :: any } })
 			end
 			if state.focus == "subtask" and act ~= "add_subtask" and act ~= "viewport" and act ~= "reload_external" then
 				state.focus = nil
-				cx:frame({ { "focus", tern.json.null } })
+				cx:frame({ { "focus", tern.json.null :: any } })
 			end
 			handle_action(state, event, cx)
 			if had_editor and state.focus ~= "editor" then
-				cx:frame({ { "focus", tern.json.null } })
+				cx:frame({ { "focus", tern.json.null :: any } })
 			end
 			return
 		end
@@ -4633,7 +4656,7 @@ tern.block.define("board", {
 			if event.item == "board" or event.item == "list" then
 				if state.editing then
 					commit_editor(state, cx)
-					cx:frame({ { "focus", tern.json.null } })
+					cx:frame({ { "focus", tern.json.null :: any } })
 				end
 				state.view = event.item
 			end
@@ -4656,7 +4679,7 @@ tern.block.define("board", {
 			else
 				state.focus = nil
 			end
-			cx:frame({ { "focus", event.id or tern.json.null } })
+			cx:frame({ { "focus", (event.id or tern.json.null) :: any } })
 			return
 		end
 		if event.ev == "edit" then

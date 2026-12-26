@@ -1,12 +1,16 @@
 schema = 1
 id = "flowboard"
 name = "Flow Board"
-version = "0.4.1"
+version = "0.5.0"
 description = "A responsive Flow Board for Markdown task boards with drag-and-drop, layout animations, metadata pills, a docked card inspector, live disk sync, and Carly integration."
 icon = "kanban"
 host = "src/host.luau"
 window = "src/window.luau"
 styles = ["styles/board.css"]
+
+[ui.popup]
+entry = "src/popup.luau"
+styles = ["styles/popup.css"]
 
 [[blocks]]
 id = "board"
