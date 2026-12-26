@@ -220,6 +220,7 @@
 	min-height: 120px;
 	max-height: 380px;
 	overflow-y: auto;
+	overscroll-behavior-y: contain;
 	padding: 6px 8px;
 	display: flex;
 	flex-direction: column;
