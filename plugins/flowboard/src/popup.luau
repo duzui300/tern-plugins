@@ -32,23 +32,36 @@ type PopupModel = {
 	lanes: { PopupLane },
 }
 
+type MenuRow =
+	{
+		id: string,
+		label: string,
+		keys: string?,
+		disabled: boolean?,
+		destructive: boolean?,
+	}
+	| string
+
 local current_model: PopupModel? = nil
 local selected_lane: string? = nil
 local hide_done = false
 local draft_text = ""
 local add_lane_title: string? = nil
 
-local filter_gen = 0
-local filter_root_key: string? = nil
+local unbound_gen = 0
+local unbound_root_key: string? = nil
 local list_gen = 0
 local list_root_key: string? = nil
 
-local chip_lane_map: { [string]: string } = {}
 local check_card_map: { [string]: string } = {}
 local open_card_map: { [string]: string } = {}
 
 local function trim(s: string): string
 	return (s:match("^%s*(.-)%s*$")) or ""
+end
+
+local function lane_count(lane: PopupLane): number
+	return if lane.done then lane.total else lane.open
 end
 
 local function resolve_add_lane(lanes: { PopupLane }): string
@@ -72,20 +85,9 @@ local function resolve_add_lane(lanes: { PopupLane }): string
 	return lanes[1].title
 end
 
-local function cycle_add_lane(lanes: { PopupLane }): string
-	if #lanes == 0 then
-		return "Todo"
-	end
-	local current = resolve_add_lane(lanes)
-	for i, lane in ipairs(lanes) do
-		if lane.title == current then
-			local next_idx = if i >= #lanes then 1 else (i + 1)
-			add_lane_title = lanes[next_idx].title
-			return lanes[next_idx].title
-		end
-	end
-	add_lane_title = lanes[1].title
-	return lanes[1].title
+local function update_add_lane_button(ui: PaneUI, lane_title: string)
+	ui.text("add-lane", lane_title .. " ▾")
+	ui.attr("add-lane", "title", "Target lane: " .. lane_title)
 end
 
 local function validate_selected_lane(lanes: { PopupLane })
@@ -100,41 +102,77 @@ local function validate_selected_lane(lanes: { PopupLane })
 	selected_lane = nil
 end
 
+local function mount_unbound(ui: PaneUI)
+	if unbound_root_key ~= nil then
+		return
+	end
+	unbound_gen += 1
+	local root = "unb-" .. tostring(unbound_gen)
+	unbound_root_key = root
+
+	ui.el(root, "unbound-slot", "div")
+	ui.classes(root, "fb-pop-unbound")
+
+	local title_k = root .. "-title"
+	ui.el(title_k, root, "div")
+	ui.classes(title_k, "fb-pop-unbound-title")
+	ui.text(title_k, "No TODO file bound")
+
+	local desc_k = root .. "-desc"
+	ui.el(desc_k, root, "div")
+	ui.classes(desc_k, "fb-pop-unbound-desc")
+	ui.text(desc_k, "Flow Board binds to one Markdown TODO file so your widget and quick popup stay pinned across workspaces.")
+
+	local actions_k = root .. "-actions"
+	ui.el(actions_k, root, "div")
+	ui.classes(actions_k, "fb-pop-unbound-actions")
+
+	local bind_k = root .. "-bind"
+	ui.el(bind_k, actions_k, "button")
+	ui.classes(bind_k, "fb-pop-btn fb-pop-btn-primary")
+	ui.text(bind_k, "Bind TODO file...")
+	ui.bind(bind_k, "click")
+
+	local close_k = root .. "-close"
+	ui.el(close_k, actions_k, "button")
+	ui.classes(close_k, "fb-pop-btn")
+	ui.text(close_k, "Close")
+	ui.bind(close_k, "click")
+end
+
+local function unmount_unbound(ui: PaneUI)
+	if unbound_root_key ~= nil then
+		ui.remove(unbound_root_key)
+		unbound_root_key = nil
+	end
+end
+
 local function render_filters(ui: PaneUI, model: PopupModel)
-	if filter_root_key ~= nil then
-		ui.remove(filter_root_key)
-		filter_root_key = nil
-	end
-	chip_lane_map = {}
+	ui.classes("filter-all", if selected_lane == nil then "fb-pop-chip fb-pop-chip-active" else "fb-pop-chip")
+	ui.text("filter-all", "All (" .. tostring(model.open) .. ")")
 
-	filter_gen += 1
-	local root = "flt-" .. tostring(filter_gen)
-	filter_root_key = root
-	ui.el(root, "filters-slot", "div")
-	ui.classes(root, "fb-pop-filters")
-
-	local all_key = root .. "-all"
-	ui.el(all_key, root, "button")
-	ui.classes(all_key, if selected_lane == nil then "fb-pop-chip fb-pop-chip-active" else "fb-pop-chip")
-	ui.text(all_key, "All (" .. tostring(model.open) .. ")")
-	ui.bind(all_key, "click")
-
-	for i, lane in ipairs(model.lanes) do
-		local k = root .. "-l" .. tostring(i)
-		chip_lane_map[k] = lane.title
-		ui.el(k, root, "button")
-		local active = selected_lane == lane.title
-		ui.classes(k, if active then "fb-pop-chip fb-pop-chip-active" else "fb-pop-chip")
-		local count_num = if lane.done then lane.total else lane.open
-		ui.text(k, lane.title .. " " .. tostring(count_num))
-		ui.bind(k, "click")
+	if selected_lane == nil then
+		ui.classes("filter-lane", "fb-pop-chip fb-pop-chip-lane")
+		ui.text("filter-lane", "Filter lane ▾")
+		ui.attr("filter-lane", "title", "Filter by lane")
+	else
+		local count = 0
+		for _, lane in ipairs(model.lanes) do
+			if lane.title == selected_lane then
+				count = lane_count(lane)
+				break
+			end
+		end
+		ui.classes("filter-lane", "fb-pop-chip fb-pop-chip-lane fb-pop-chip-active")
+		ui.text("filter-lane", selected_lane .. " (" .. tostring(count) .. ") ▾")
+		ui.attr("filter-lane", "title", "Filtered lane: " .. selected_lane)
 	end
 
-	local hide_key = root .. "-hide"
-	ui.el(hide_key, root, "button")
-	ui.classes(hide_key, if hide_done then "fb-pop-chip fb-pop-chip-hide fb-pop-chip-active" else "fb-pop-chip fb-pop-chip-hide")
-	ui.text(hide_key, if hide_done then "Done hidden" else "Hide done")
-	ui.bind(hide_key, "click")
+	ui.classes(
+		"filter-hide",
+		if hide_done then "fb-pop-chip fb-pop-chip-hide fb-pop-chip-active" else "fb-pop-chip fb-pop-chip-hide"
+	)
+	ui.text("filter-hide", if hide_done then "Done hidden" else "Hide done")
 end
 
 local function render_card_row(ui: PaneUI, parent: string, prefix: string, card: PopupCard)
@@ -288,23 +326,20 @@ end
 local function apply_model(ui: PaneUI, model: PopupModel)
 	current_model = model
 	if not model.bound then
-		ui.classes("unbound", "fb-pop-unbound")
+		ui.classes("unbound-slot", "fb-pop-unbound-slot")
 		ui.classes("bound", "fb-pop-bound fb-hidden")
-		if filter_root_key ~= nil then
-			ui.remove(filter_root_key)
-			filter_root_key = nil
-		end
+		mount_unbound(ui)
 		if list_root_key ~= nil then
 			ui.remove(list_root_key)
 			list_root_key = nil
 		end
-		chip_lane_map = {}
 		check_card_map = {}
 		open_card_map = {}
 		return
 	end
 
-	ui.classes("unbound", "fb-pop-unbound fb-hidden")
+	unmount_unbound(ui)
+	ui.classes("unbound-slot", "fb-pop-unbound-slot fb-hidden")
 	ui.classes("bound", "fb-pop-bound")
 
 	ui.text("head-name", model.name or "TODO.md")
@@ -328,8 +363,7 @@ local function apply_model(ui: PaneUI, model: PopupModel)
 
 	validate_selected_lane(model.lanes)
 	local active_add_lane = resolve_add_lane(model.lanes)
-	ui.text("add-lane", active_add_lane)
-	ui.attr("add-lane", "title", "Target lane: " .. active_add_lane .. " (click to cycle)")
+	update_add_lane_button(ui, active_add_lane)
 
 	render_filters(ui, model)
 	render_list(ui, model)
@@ -353,29 +387,8 @@ local program: PaneProgram<PopupModel> = {
 		ui.classes("pop", "fb-pop")
 		ui.shortcut("pop", "escape", "close")
 
-		ui.el("unbound", "pop", "div")
-		ui.classes("unbound", "fb-pop-unbound fb-hidden")
-
-		ui.el("unbound-title", "unbound", "div")
-		ui.classes("unbound-title", "fb-pop-unbound-title")
-		ui.text("unbound-title", "No TODO file bound")
-
-		ui.el("unbound-desc", "unbound", "div")
-		ui.classes("unbound-desc", "fb-pop-unbound-desc")
-		ui.text("unbound-desc", "Flow Board binds to one Markdown TODO file so your widget and quick popup stay pinned across workspaces.")
-
-		ui.el("unbound-actions", "unbound", "div")
-		ui.classes("unbound-actions", "fb-pop-unbound-actions")
-
-		ui.el("btn-unbound-bind", "unbound-actions", "button")
-		ui.classes("btn-unbound-bind", "fb-pop-btn fb-pop-btn-primary")
-		ui.text("btn-unbound-bind", "Bind TODO file...")
-		ui.bind("btn-unbound-bind", "click")
-
-		ui.el("btn-unbound-close", "unbound-actions", "button")
-		ui.classes("btn-unbound-close", "fb-pop-btn")
-		ui.text("btn-unbound-close", "Close")
-		ui.bind("btn-unbound-close", "click")
+		ui.el("unbound-slot", "pop", "div")
+		ui.classes("unbound-slot", "fb-pop-unbound-slot fb-hidden")
 
 		ui.el("bound", "pop", "div")
 		ui.classes("bound", "fb-pop-bound fb-hidden")
@@ -442,7 +455,7 @@ local program: PaneProgram<PopupModel> = {
 
 		ui.el("add-lane", "add-bar", "button")
 		ui.classes("add-lane", "fb-pop-lane-pick")
-		ui.text("add-lane", "Todo")
+		ui.text("add-lane", "Todo ▾")
 		ui.bind("add-lane", "click")
 
 		ui.el("add-submit", "add-bar", "button")
@@ -450,8 +463,26 @@ local program: PaneProgram<PopupModel> = {
 		ui.text("add-submit", "Add")
 		ui.bind("add-submit", "click")
 
-		ui.el("filters-slot", "bound", "div")
-		ui.classes("filters-slot", "fb-pop-filters-slot")
+		ui.el("filters", "bound", "div")
+		ui.classes("filters", "fb-pop-filters")
+
+		ui.el("filters-left", "filters", "div")
+		ui.classes("filters-left", "fb-pop-filters-left")
+
+		ui.el("filter-all", "filters-left", "button")
+		ui.classes("filter-all", "fb-pop-chip fb-pop-chip-active")
+		ui.text("filter-all", "All (0)")
+		ui.bind("filter-all", "click")
+
+		ui.el("filter-lane", "filters-left", "button")
+		ui.classes("filter-lane", "fb-pop-chip fb-pop-chip-lane")
+		ui.text("filter-lane", "Filter lane ▾")
+		ui.bind("filter-lane", "click")
+
+		ui.el("filter-hide", "filters", "button")
+		ui.classes("filter-hide", "fb-pop-chip fb-pop-chip-hide")
+		ui.text("filter-hide", "Hide done")
+		ui.bind("filter-hide", "click")
 
 		ui.el("list-slot", "bound", "div")
 		ui.classes("list-slot", "fb-pop-list-slot")
@@ -478,52 +509,122 @@ local program: PaneProgram<PopupModel> = {
 			return
 		end
 
+		if ev.ev == "menu" then
+			if ev.value == "" or current_model == nil then
+				return
+			end
+			if ev.key == "filter-lane" then
+				if ev.value == "__all__" then
+					selected_lane = nil
+				else
+					local idx_str = ev.value:match("^lane:(%d+)$")
+					local idx = if idx_str then tonumber(idx_str) else nil
+					if idx ~= nil then
+						local lane = current_model.lanes[idx]
+						if lane ~= nil then
+							selected_lane = lane.title
+						end
+					end
+				end
+				render_filters(ui, current_model)
+				render_list(ui, current_model)
+				return
+			elseif ev.key == "add-lane" then
+				local idx_str = ev.value:match("^lane:(%d+)$")
+				local idx = if idx_str then tonumber(idx_str) else nil
+				if idx ~= nil then
+					local lane = current_model.lanes[idx]
+					if lane ~= nil then
+						add_lane_title = lane.title
+						update_add_lane_button(ui, lane.title)
+					end
+				end
+				return
+			end
+			return
+		end
+
 		if ev.ev ~= "click" then
 			return
 		end
 
-		if ev.key == "btn-bind" or ev.key == "btn-unbound-bind" then
+		if unbound_root_key ~= nil then
+			if ev.key == unbound_root_key .. "-bind" then
+				ui.send("popup", "bind", "")
+				return
+			elseif ev.key == unbound_root_key .. "-close" then
+				ui.send("popup", "close", "")
+				return
+			end
+		end
+
+		if ev.key == "btn-bind" then
 			ui.send("popup", "bind", "")
 			return
 		elseif ev.key == "btn-open" then
 			ui.send("popup", "open-full", "")
 			return
-		elseif ev.key == "btn-close" or ev.key == "btn-unbound-close" then
+		elseif ev.key == "btn-close" then
 			ui.send("popup", "close", "")
 			return
 		elseif ev.key == "add-submit" then
 			submit_draft(ui, draft_text)
 			return
 		elseif ev.key == "add-lane" then
-			if current_model then
-				local next_lane = cycle_add_lane(current_model.lanes)
-				ui.text("add-lane", next_lane)
-				ui.attr("add-lane", "title", "Target lane: " .. next_lane .. " (click to cycle)")
+			if current_model and #current_model.lanes > 0 then
+				local active_lane = resolve_add_lane(current_model.lanes)
+				local rows: { MenuRow } = {}
+				local selected_id: string? = nil
+				for i, lane in ipairs(current_model.lanes) do
+					if #rows >= 64 then
+						break
+					end
+					local row_id = "lane:" .. tostring(i)
+					if lane.title == active_lane then
+						selected_id = row_id
+					end
+					table.insert(rows, {
+						id = row_id,
+						label = lane.title,
+					})
+				end
+				ui.menu("add-lane", rows, { select = selected_id })
 			end
 			return
-		end
-
-		if filter_root_key ~= nil then
-			if ev.key == filter_root_key .. "-all" then
-				selected_lane = nil
-				if current_model then
-					render_filters(ui, current_model)
-					render_list(ui, current_model)
-				end
-				return
-			elseif ev.key == filter_root_key .. "-hide" then
-				hide_done = not hide_done
-				if current_model then
-					render_filters(ui, current_model)
-					render_list(ui, current_model)
-				end
-				return
+		elseif ev.key == "filter-all" then
+			selected_lane = nil
+			if current_model then
+				render_filters(ui, current_model)
+				render_list(ui, current_model)
 			end
-		end
-
-		local chip_lane = chip_lane_map[ev.key]
-		if chip_lane ~= nil then
-			selected_lane = chip_lane
+			return
+		elseif ev.key == "filter-lane" then
+			if current_model then
+				local rows: { MenuRow } = {
+					{ id = "__all__", label = "All lanes (" .. tostring(current_model.open) .. ")" },
+				}
+				local selected_id = "__all__"
+				if #current_model.lanes > 0 then
+					table.insert(rows, "-")
+					for i, lane in ipairs(current_model.lanes) do
+						if #rows >= 64 then
+							break
+						end
+						local row_id = "lane:" .. tostring(i)
+						if selected_lane == lane.title then
+							selected_id = row_id
+						end
+						table.insert(rows, {
+							id = row_id,
+							label = lane.title .. " (" .. tostring(lane_count(lane)) .. ")",
+						})
+					end
+				end
+				ui.menu("filter-lane", rows, { select = selected_id })
+			end
+			return
+		elseif ev.key == "filter-hide" then
+			hide_done = not hide_done
 			if current_model then
 				render_filters(ui, current_model)
 				render_list(ui, current_model)
@@ -546,9 +647,8 @@ local program: PaneProgram<PopupModel> = {
 
 	unmount = function(_ui: PaneUI)
 		current_model = nil
-		filter_root_key = nil
+		unbound_root_key = nil
 		list_root_key = nil
-		chip_lane_map = {}
 		check_card_map = {}
 		open_card_map = {}
 	end,
