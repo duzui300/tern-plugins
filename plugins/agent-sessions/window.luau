@@ -3,7 +3,8 @@ local DATA_DIR = tern.plugin.data
 local BLOCK_KIND = "agent-sessions.manager"
 local LINK_PREFIX = "tern-agent-sessions://"
 local SAFE_ID = "^[%w_][%w%-_%.]*$"
-local RECENT_CACHE_MAX = 40
+local RECENT_CACHE_MAX = 80
+local POPUP_ID = "agent-sessions-popup"
 
 local AGENT_LABEL = {
 	claude = "Claude",
@@ -26,6 +27,8 @@ local sync_timer: TimerHandle? = nil
 local sync_first_at: number? = nil
 local followup_live_timer: TimerHandle? = nil
 local reload_timer: TimerHandle? = nil
+local popup_open = false
+local widget_row_key_fallbacks: { [string]: string } = {}
 
 local function trim(s: string?): string
 	return (s or ""):match("^%s*(.-)%s*$") or ""
@@ -66,7 +69,53 @@ end
 
 local function single_line(s: any): string
 	if type(s) ~= "string" then return "" end
-	return trim(s:gsub("[\r\n]+", " "))
+	local flat = s:gsub("[\r\n]+", " ")
+	return trim(flat)
+end
+
+local function visual_width(text: string): number
+	local s = single_line(text)
+	if s == "" then return 0 end
+	local ok, w = pcall(function()
+		local cols = 0
+		for _, cp in utf8.codes(s) do
+			cols += if cp >= 0x1100 then 2 else 1
+		end
+		return cols
+	end)
+	if ok and type(w) == "number" then
+		return w
+	end
+	return #s
+end
+
+local function clamp_visual(text: string, max_cols: number): string
+	local s = single_line(text)
+	if max_cols <= 0 or s == "" then return "" end
+	local ok, result = pcall(function()
+		local cols = 0
+		local cut_at: number? = nil
+		local limit_with_ellipsis = max_cols - 1
+		for pos, cp in utf8.codes(s) do
+			local w = if cp >= 0x1100 then 2 else 1
+			if cut_at == nil and (cols + w) > limit_with_ellipsis then
+				cut_at = pos
+			end
+			cols += w
+			if cols > max_cols then
+				if cut_at and cut_at > 1 then
+					local head = (s:sub(1, cut_at - 1):gsub("%s+$", ""))
+					return head .. "…"
+				end
+				return "…"
+			end
+		end
+		return s
+	end)
+	if ok and type(result) == "string" then
+		return result
+	end
+	return s:sub(1, max_cols)
 end
 
 local function cut_chars(t: string?, maxc: number): string
@@ -133,6 +182,47 @@ local function is_hidden(s: any): boolean
 	return cached_hidden[key_of(s)] == true
 end
 
+local function is_saved_session(s: any): boolean
+	local entry = cached_aliases_tags[key_of(s)]
+	if type(entry) ~= "table" then
+		return false
+	end
+	if type(entry.alias) == "string" and trim(entry.alias) ~= "" then
+		return true
+	end
+	if type(entry.tags) == "table" and #entry.tags > 0 then
+		return true
+	end
+	return false
+end
+
+local function is_noise_session(s: any): boolean
+	if is_saved_session(s) then
+		return false
+	end
+	local title = trim(if type(s.title) == "string" then s.title else "")
+	if title == "" then
+		return true
+	end
+	local lower = title:lower()
+	if lower == "(untitled)" then
+		return true
+	end
+	if lower:sub(1, 5) == "read "
+		and (lower:find("worker.md", 1, true) ~= nil or lower:find("skill.md", 1, true) ~= nil)
+	then
+		return true
+	end
+	if lower:sub(1, 10) == "[subagent]"
+		or lower:sub(1, 9) == "subagent:"
+		or lower:sub(1, 10) == "you are a "
+		or lower:sub(1, 11) == "you are an "
+	then
+		return true
+	end
+	return false
+end
+
 local function visible_rows_of(rows: { any }): { any }
 	local out: { any } = {}
 	for _, s in ipairs(rows) do
@@ -141,6 +231,44 @@ local function visible_rows_of(rows: { any }): { any }
 		end
 	end
 	return out
+end
+
+local function useful_rows_of(rows: { any }): { any }
+	local out: { any } = {}
+	for _, s in ipairs(rows) do
+		if not is_hidden(s) and not is_noise_session(s) then
+			out[#out + 1] = s
+		end
+	end
+	return out
+end
+
+local function is_same_or_nested_folder(session_cwd_key: string, target_cwd_key: string): (boolean, boolean)
+	if session_cwd_key == "" or target_cwd_key == "" then
+		return false, false
+	end
+	if session_cwd_key == target_cwd_key then
+		return true, true
+	end
+	local sep = if tern.runtime.os == "windows" then "\\" else "/"
+	local home_key = path_key(home_dir())
+	if session_cwd_key == home_key or target_cwd_key == home_key then
+		return false, false
+	end
+	if math.min(#session_cwd_key, #target_cwd_key) < 6 then
+		return false, false
+	end
+	if session_cwd_key:sub(1, #target_cwd_key) == target_cwd_key
+		and session_cwd_key:sub(#target_cwd_key + 1, #target_cwd_key + 1) == sep
+	then
+		return true, false
+	end
+	if target_cwd_key:sub(1, #session_cwd_key) == session_cwd_key
+		and target_cwd_key:sub(#session_cwd_key + 1, #session_cwd_key + 1) == sep
+	then
+		return true, false
+	end
+	return false, false
 end
 
 local function is_network_path(p: string): boolean
@@ -319,15 +447,16 @@ local function scan_recent_stream(
 		})
 	end)
 	if ok and child_or_err then
+		local pid = child_or_err.pid
 		spawned_child = child_or_err
-		spawned_pid = child_or_err.pid
+		spawned_pid = pid
 		timeout_timer = tern.timer(SCAN_TIMEOUT_MS, function()
 			timeout_timer = nil
 			if unloaded then return end
 			timed_out = true
 			pcall(function() child_or_err:kill("terminate") end)
 		end)
-		active_scan_children[spawned_pid] = {
+		active_scan_children[pid] = {
 			child = child_or_err,
 			timer = timeout_timer,
 		}
@@ -341,6 +470,7 @@ local function scan_recent_stream(
 end
 
 local notify_manager_blocks: (cx: WindowCx, act: string) -> ()
+local update_popup_if_open: (cx: WindowCx?) -> ()
 
 local function start_coordinated_scan()
 	if unloaded or scan_coord.running then return end
@@ -363,6 +493,7 @@ local function start_coordinated_scan()
 				notify_manager_blocks(cx, "recent-sync")
 			end
 		end
+		update_popup_if_open(cx)
 		for _, w in ipairs(waiters) do
 			pcall(w, result_rows, err, cx)
 		end
@@ -466,7 +597,7 @@ local RESUME_SPEC: { [string]: { acp: ResumeModeSpec, tui: ResumeModeSpec } } = 
 }
 
 local function normalize_resume_mode(mode: any): ResumeMode
-	return mode == "tui" and "tui" or "acp"
+	return if mode == "tui" then "tui" else "acp"
 end
 
 local function resume_cmd(agent: string, id: string, bypass: boolean, mode: string?): string?
@@ -490,7 +621,7 @@ local function shell_kind(shell: string?): "cmd" | "pwsh" | "posix"
 	elseif base:find("bash", 1, true) or base:find("zsh", 1, true) or base:find("fish", 1, true) or base == "sh" then
 		return "posix"
 	end
-	return tern.runtime.os == "windows" and "pwsh" or "posix"
+	return if tern.runtime.os == "windows" then "pwsh" else "posix"
 end
 
 local function shell_quote_dir(shell: string?, cwd: string): string
@@ -870,6 +1001,7 @@ sync_live_agents_now = function(cx: WindowCx)
 		cached_live_sig = sig
 		tern.chrome.refresh()
 		notify_manager_blocks(cx, "live-sync")
+		update_popup_if_open(cx)
 		if live_pane_added then
 			schedule_recent_refresh(2500)
 		end
@@ -1081,6 +1213,7 @@ tern.route.link(function(link, cx)
 			pcall(tern.kv.set, "aliases_tags", latest)
 			cached_aliases_tags = latest
 			notify_manager_blocks(cx2, "kv-sync")
+			update_popup_if_open(cx2)
 			tern.chrome.refresh()
 		end)
 	elseif action == "prompt_tags" then
@@ -1118,6 +1251,7 @@ tern.route.link(function(link, cx)
 			pcall(tern.kv.set, "aliases_tags", latest)
 			cached_aliases_tags = latest
 			notify_manager_blocks(cx2, "kv-sync")
+			update_popup_if_open(cx2)
 			tern.chrome.refresh()
 		end)
 	elseif action == "carly" then
@@ -1126,6 +1260,264 @@ tern.route.link(function(link, cx)
 
 	return { handled = true }
 end)
+
+local function sorted_live_entries(): { any }
+	local out: { any } = {}
+	for _, info in pairs(cached_live) do
+		if type(info) == "table" and type(info.pane) == "number" then
+			out[#out + 1] = info
+		end
+	end
+	table.sort(out, function(a, b)
+		local aw = a.state == "working"
+		local bw = b.state == "working"
+		if aw ~= bw then
+			return aw
+		end
+		return (a.pane or 0) < (b.pane or 0)
+	end)
+	return out
+end
+
+local function focused_cwd_from_cx(cx: WindowCx?): string
+	if cx then
+		local fid = cx.session:focused()
+		if fid then
+			local info = cx.session:pane(fid)
+			if info and info.block ~= BLOCK_KIND and type(info.cwd) == "string" and info.cwd ~= "" then
+				local norm = normalize_path(info.cwd)
+				if norm ~= "" then
+					last_focused_cwd = norm
+					return norm
+				end
+			end
+		end
+	end
+	return last_focused_cwd
+end
+
+local function find_session_by_key(target_key: string): any
+	for _, item in ipairs(cached_recent) do
+		if key_of(item) == target_key then
+			return item
+		end
+	end
+	return nil
+end
+
+local function build_popup_model(cx: WindowCx?): { [string]: any }
+	local cur_cwd = focused_cwd_from_cx(cx)
+	local cur_cwd_key = path_key(cur_cwd)
+	local visible_recent = visible_rows_of(cached_recent)
+	local live_map = compute_live_map(visible_recent)
+	local live_entries = sorted_live_entries()
+	local live_by_pane: { [number]: any } = {}
+	for _, info in ipairs(live_entries) do
+		live_by_pane[info.pane] = info
+	end
+
+	local matched_panes: { [number]: boolean } = {}
+	local sessions_out: { any } = {}
+	local folder_count = 0
+	local saved_count = 0
+	local useful_count = 0
+
+	for _, s in ipairs(visible_recent) do
+		local k = key_of(s)
+		local live_pane = live_map[k]
+		local live_info = if live_pane then live_by_pane[live_pane] else nil
+		if live_pane then
+			matched_panes[live_pane] = true
+		end
+		local saved = is_saved_session(s)
+		local noise = is_noise_session(s)
+		local in_folder, exact_folder = is_same_or_nested_folder(path_key(s.cwd), cur_cwd_key)
+		if saved then
+			saved_count += 1
+		end
+		if not noise then
+			useful_count += 1
+			if in_folder then
+				folder_count += 1
+			end
+		end
+
+		local entry = cached_aliases_tags[k]
+		local tags: { string } = (type(entry) == "table" and type(entry.tags) == "table") and entry.tags or {}
+		local tag_parts: { string } = {}
+		for _, t in ipairs(tags) do
+			if type(t) == "string" and t ~= "" then
+				tag_parts[#tag_parts + 1] = "#" .. t
+			end
+		end
+		local tags_text = table.concat(tag_parts, " ")
+		local title = display_title_of(s)
+		local ag = s.agent or ""
+		local ag_label = AGENT_LABEL[ag] or ag
+		local folder = short_cwd(s.cwd)
+		local hay = (title .. " " .. ag_label .. " " .. ag .. " " .. folder .. " " .. (s.cwd or "") .. " " .. tags_text):lower()
+
+		sessions_out[#sessions_out + 1] = {
+			key = k,
+			agent = ag,
+			agentLabel = ag_label,
+			title = title,
+			folder = folder,
+			cwd = s.cwd or "",
+			ago = format_ago(s.time),
+			time = s.time or 0,
+			tags = tags,
+			tagsText = tags_text,
+			isLive = live_pane ~= nil,
+			livePane = live_pane,
+			liveState = if live_info then (live_info.state or "idle") else nil,
+			inFolder = in_folder,
+			exactFolder = exact_folder,
+			isSaved = saved,
+			isNoise = noise,
+			supportsTui = (ag == "claude" or ag == "antigravity" or ag == "omp"),
+			canResume = (ag ~= "carly"),
+			searchHay = hay,
+		}
+	end
+
+	local live_only: { any } = {}
+	for _, info in ipairs(live_entries) do
+		if not matched_panes[info.pane] then
+			local ag = program_to_agent(info.program, info.command) or info.program or "agent"
+			local ag_label = AGENT_LABEL[ag] or ag
+			local folder = short_cwd(info.cwd)
+			local raw_title = single_line(info.title)
+			local title = if raw_title ~= ""
+				then raw_title
+				elseif folder ~= "" then folder
+				else "pane #" .. tostring(info.pane)
+			local hay = (title .. " " .. ag_label .. " " .. ag .. " " .. folder .. " " .. (info.cwd or "") .. " live"):lower()
+			live_only[#live_only + 1] = {
+				pane = info.pane,
+				agent = ag,
+				agentLabel = ag_label,
+				state = info.state or "idle",
+				title = title,
+				folder = folder,
+				cwd = info.cwd or "",
+				searchHay = hay,
+			}
+		end
+	end
+
+	return {
+		cwd = cur_cwd,
+		cwdLabel = short_cwd(cur_cwd),
+		liveCount = #live_entries,
+		folderCount = folder_count,
+		savedCount = saved_count,
+		usefulCount = useful_count,
+		totalCount = #visible_recent,
+		scanning = scan_coord.running,
+		liveOnly = live_only,
+		sessions = sessions_out,
+	}
+end
+
+local function close_popup()
+	if not popup_open then return end
+	popup_open = false
+	pcall(tern.ui.unmount, POPUP_ID)
+end
+
+update_popup_if_open = function(cx: WindowCx?)
+	if not popup_open or unloaded then return end
+	local ok = pcall(tern.ui.update, POPUP_ID, build_popup_model(cx))
+	if not ok then
+		popup_open = false
+	end
+end
+
+local function handle_popup_event(ev: { key: string, ev: string, value: string, [string]: any }, cx: WindowCx)
+	if ev.ev == "dismiss" then
+		close_popup()
+		return
+	end
+	if ev.ev ~= "action" then return end
+	local val = ev.value or ""
+	if val == "close" then
+		close_popup()
+	elseif val == "open-full" then
+		close_popup()
+		open_manager(cx)
+	elseif val == "rescan" then
+		request_recent_scan({ force = true })
+		update_popup_if_open(cx)
+	else
+		local focus_str = val:match("^focus:(%d+)$")
+		if focus_str then
+			local pane_id = tonumber(focus_str)
+			close_popup()
+			if pane_id then
+				focus_pane(cx, pane_id)
+			end
+			return
+		end
+		local tui_key = val:match("^resume%-tui:(.+)$")
+		if tui_key then
+			close_popup()
+			reload_caches()
+			local s = find_session_by_key(tui_key)
+			if s then
+				resume_session(cx, s, nil, "tui")
+			else
+				open_manager(cx)
+			end
+			return
+		end
+		local res_key = val:match("^resume:(.+)$")
+		if res_key then
+			close_popup()
+			reload_caches()
+			local s = find_session_by_key(res_key)
+			if not s then
+				open_manager(cx)
+			elseif s.agent == "carly" then
+				open_manager(cx)
+			else
+				resume_session(cx, s)
+			end
+		end
+	end
+end
+
+local function open_popup(cx: WindowCx)
+	reload_caches()
+	sync_live_agents_now(cx)
+	if not cache_is_fresh() or #cached_recent == 0 then
+		request_recent_scan({ force = true })
+	end
+	popup_open = true
+	local ok, err = pcall(tern.ui.mount, POPUP_ID, {
+		ui = "popup",
+		slot = "statusbar.popover",
+		model = build_popup_model(cx),
+		event = function(ev, cx2)
+			handle_popup_event(ev, cx2)
+		end,
+		closed = function(_reason, _err, _cx2)
+			popup_open = false
+		end,
+	})
+	if not ok then
+		popup_open = false
+		cx:toast("error", "Could not open Agent Sessions popup", tostring(err):sub(1, 200))
+	end
+end
+
+local function toggle_popup(cx: WindowCx)
+	if popup_open then
+		close_popup()
+	else
+		open_popup(cx)
+	end
+end
 
 tern.command({
 	id = "open",
@@ -1144,6 +1536,16 @@ tern.command({
 	group = "Agents",
 	run = function(cx)
 		quick_resume(cx)
+	end,
+})
+
+tern.command({
+	id = "toggle-popup",
+	title = "Agent sessions popup",
+	icon = "history",
+	group = "Agents",
+	run = function(cx)
+		toggle_popup(cx)
 	end,
 })
 
@@ -1177,6 +1579,7 @@ end)
 
 tern.on("unload", function()
 	unloaded = true
+	close_popup()
 	for pid, active in pairs(active_scan_children) do
 		if active.timer then
 			pcall(function() active.timer:cancel() end)
@@ -1246,71 +1649,235 @@ tern.on("focus", function(ev, cx)
 		if info.block == BLOCK_KIND then
 			reload_caches()
 			tern.chrome.refresh()
+			update_popup_if_open(cx)
 		elseif info.cwd and info.cwd ~= "" then
-			last_focused_cwd = normalize_path(info.cwd)
+			local norm = normalize_path(info.cwd)
+			if norm ~= last_focused_cwd then
+				last_focused_cwd = norm
+				update_popup_if_open(cx)
+			end
 		end
 	end
 end)
 
 tern.chrome.widget("recent", {
 	name = "Agent Sessions",
-	description = "Active agents and latest coding sessions with 1-click resume",
+	description = "Active agents, folder sessions, saved items and quick popup",
 	icon = "history",
 	styles = { "text" },
-	render = function(_pane)
+	render = function(pane: StatusPaneInfo?): WidgetView?
 		if last_kv_reload_ms == 0 or (tern.now() - last_kv_reload_ms) >= 5000 then
 			reload_caches()
 		end
-		local active_panes = 0
-		for _, info in pairs(cached_live) do
-			if type(info) == "table" and type(info.pane) == "number" then
-				active_panes += 1
+
+		local cur_cwd = if pane and type(pane.cwd) == "string" and pane.cwd ~= ""
+			then normalize_path(pane.cwd)
+			else last_focused_cwd
+		local cur_cwd_key = path_key(cur_cwd)
+
+		local visible_recent = visible_rows_of(cached_recent)
+		local useful = useful_rows_of(cached_recent)
+		local live_map = compute_live_map(visible_recent)
+		local live_entries = sorted_live_entries()
+
+		local pane_to_session: { [number]: any } = {}
+		for _, s in ipairs(visible_recent) do
+			local p = live_map[key_of(s)]
+			if p and not pane_to_session[p] then
+				pane_to_session[p] = s
 			end
 		end
 
-		local visible_recent = visible_rows_of(cached_recent)
-		local total = #visible_recent
-		local live_map = compute_live_map(visible_recent)
-		local matched_live = 0
-		for _ in pairs(live_map) do matched_live += 1 end
-		local active = matched_live > 0 and matched_live or active_panes
+		widget_row_key_fallbacks = {}
+		local fallback_seq = 0
+		local function card_session_id(k: string): string
+			local full = "k:" .. k
+			if #full <= 64 then
+				return full
+			end
+			fallback_seq += 1
+			local short_id = "x:" .. tostring(fallback_seq)
+			widget_row_key_fallbacks[short_id] = k
+			return short_id
+		end
 
-		local card: { WidgetCardRow } = {}
-		local limit = math.min(total, 6)
-		for i = 1, limit do
-			local s = visible_recent[i]
-			local k = key_of(s)
-			local live_pane = live_map[k]
-			local ago = format_ago(s.time)
-			local title = cut_chars(display_title_of(s), 42)
-			local line = ago ~= "" and (title .. " · " .. ago) or title
-			local btn_id = live_pane and "focus" or ((s.agent == "carly") and "open" or "resume")
-			local btn_label = live_pane and "Focus" or ((s.agent == "carly") and "Open" or "Resume")
-			card[#card + 1] = {
-				id = "k:" .. k,
-				label = AGENT_LABEL[s.agent] or s.agent,
-				text = line,
-				tone = live_pane and "accent" or nil,
-				actions = { { id = btn_id, label = btn_label } },
+		local function make_session_row(s: any): WidgetCardRow
+			local is_carly = s.agent == "carly"
+			return {
+				id = card_session_id(key_of(s)),
+				label = clamp_visual(AGENT_LABEL[s.agent] or s.agent or "Agent", 6),
+				text = clamp_visual(display_title_of(s), 18),
+				actions = {
+					{
+						id = if is_carly then "open" else "resume",
+						label = if is_carly then "Open" else "Resume",
+					},
+				},
 			}
 		end
 
-		local text
-		if active > 0 and total > 0 then
-			text = tostring(active) .. " live · " .. tostring(total)
-		elseif active > 0 then
-			text = tostring(active) .. " live"
-		elseif total > 0 then
-			text = tostring(total)
+		local card: { WidgetCardRow } = {}
+		local shown_keys: { [string]: boolean } = {}
+		local content_rows = 0
+
+		for k in pairs(live_map) do
+			shown_keys[k] = true
+		end
+
+		if #live_entries > 0 then
+			card[#card + 1] = {
+				heading = true,
+				text = "Live",
+				label = tostring(#live_entries),
+			}
+			local live_limit = math.min(#live_entries, 4)
+			for i = 1, live_limit do
+				local info = live_entries[i]
+				local ag = program_to_agent(info.program, info.command) or info.program or "agent"
+				local matched_session = pane_to_session[info.pane]
+				local base_text: string
+				if matched_session and is_saved_session(matched_session) then
+					base_text = display_title_of(matched_session)
+				elseif short_cwd(info.cwd) ~= "" then
+					base_text = short_cwd(info.cwd)
+				elseif matched_session and not is_noise_session(matched_session) then
+					base_text = display_title_of(matched_session)
+				elseif single_line(info.title) ~= "" then
+					base_text = single_line(info.title)
+				else
+					base_text = "pane #" .. tostring(info.pane)
+				end
+				local text_val: string
+				if info.state == "working" and visual_width(base_text) + 6 <= 18 then
+					text_val = single_line(base_text) .. " · run"
+				else
+					text_val = clamp_visual(base_text, 18)
+				end
+				card[#card + 1] = {
+					id = "live:" .. tostring(info.pane),
+					label = clamp_visual(AGENT_LABEL[ag] or ag, 6),
+					text = text_val,
+					tone = if info.state == "working" then "accent" else "muted",
+					actions = { { id = "focus", label = "Focus" } },
+				}
+				content_rows += 1
+			end
+		end
+
+		local folder_count = 0
+		if cur_cwd_key ~= "" then
+			local exact_rows: { any } = {}
+			local nested_rows: { any } = {}
+			for _, s in ipairs(useful) do
+				local matched, exact = is_same_or_nested_folder(path_key(s.cwd), cur_cwd_key)
+				if matched then
+					folder_count += 1
+					if not shown_keys[key_of(s)] then
+						if exact then
+							exact_rows[#exact_rows + 1] = s
+						else
+							nested_rows[#nested_rows + 1] = s
+						end
+					end
+				end
+			end
+			local folder_rows: { any } = {}
+			for _, s in ipairs(exact_rows) do
+				if #folder_rows >= 3 then break end
+				folder_rows[#folder_rows + 1] = s
+			end
+			for _, s in ipairs(nested_rows) do
+				if #folder_rows >= 3 then break end
+				folder_rows[#folder_rows + 1] = s
+			end
+			if #folder_rows > 0 then
+				card[#card + 1] = {
+					heading = true,
+					text = "This folder",
+					label = clamp_visual(short_cwd(cur_cwd), 14),
+				}
+				for _, s in ipairs(folder_rows) do
+					shown_keys[key_of(s)] = true
+					card[#card + 1] = make_session_row(s)
+					content_rows += 1
+				end
+			end
+		end
+
+		local saved_rows: { any } = {}
+		for _, s in ipairs(visible_recent) do
+			if is_saved_session(s) and not shown_keys[key_of(s)] then
+				saved_rows[#saved_rows + 1] = s
+				if #saved_rows >= 2 then break end
+			end
+		end
+		if #saved_rows > 0 then
+			card[#card + 1] = {
+				heading = true,
+				text = "Saved",
+			}
+			for _, s in ipairs(saved_rows) do
+				shown_keys[key_of(s)] = true
+				card[#card + 1] = make_session_row(s)
+				content_rows += 1
+			end
+		end
+
+		if content_rows < 3 then
+			local need = 3 - content_rows
+			local fallback_rows: { any } = {}
+			for _, s in ipairs(useful) do
+				if not shown_keys[key_of(s)] then
+					fallback_rows[#fallback_rows + 1] = s
+					if #fallback_rows >= need then break end
+				end
+			end
+			if #fallback_rows > 0 then
+				card[#card + 1] = {
+					heading = true,
+					text = "Recent named",
+				}
+				for _, s in ipairs(fallback_rows) do
+					shown_keys[key_of(s)] = true
+					card[#card + 1] = make_session_row(s)
+					content_rows += 1
+				end
+			end
+		end
+
+		local footer_summary = if #useful > 0
+			then tostring(#useful) .. " named"
+			elseif #live_entries > 0 then tostring(#live_entries) .. " live"
+			else "No sessions"
+
+		card[#card + 1] = {
+			id = "footer",
+			text = clamp_visual(footer_summary, 16),
+			tone = "muted",
+			actions = {
+				{ id = "popup", label = "Browse" },
+				{ id = "pick", label = "Pick" },
+				{ id = "open", label = "Full" },
+			},
+		}
+
+		local active = #live_entries
+		local pill_text: string
+		if active > 0 then
+			pill_text = tostring(active) .. " live"
+		elseif folder_count > 0 then
+			pill_text = tostring(folder_count) .. " here"
+		elseif #useful > 0 then
+			pill_text = tostring(#useful) .. " sessions"
 		else
-			text = "Sessions"
+			pill_text = "Sessions"
 		end
 
 		return {
-			text = text,
-			tone = active > 0 and "accent" or nil,
-			command = "plugin.agent-sessions.open",
-			card = #card > 0 and card or nil,
+			text = pill_text,
+			tone = if active > 0 then "accent" else nil,
+			command = "plugin.agent-sessions.toggle-popup",
+			card = card,
 		}
 	end,
 })
@@ -1318,16 +1885,30 @@ tern.chrome.widget("recent", {
 tern.on("widget_action", function(ev, cx)
 	if ev.widget ~= "recent" then return false end
 	reload_caches()
-	local target_key = (ev.row or ""):match("^k:(.+)$")
-	local s: any = nil
-	if target_key then
-		for _, item in ipairs(cached_recent) do
-			if key_of(item) == target_key then
-				s = item
-				break
-			end
+	local row = ev.row or ""
+
+	if row == "footer" then
+		if ev.act == "popup" then
+			open_popup(cx)
+		elseif ev.act == "pick" then
+			quick_resume(cx)
+		else
+			open_manager(cx)
 		end
+		return true
 	end
+
+	local live_str = row:match("^live:(%d+)$")
+	if live_str then
+		local pane_id = tonumber(live_str)
+		if pane_id then
+			focus_pane(cx, pane_id)
+		end
+		return true
+	end
+
+	local target_key = row:match("^k:(.+)$") or widget_row_key_fallbacks[row]
+	local s = if target_key then find_session_by_key(target_key) else nil
 	if not s then
 		open_manager(cx)
 		return true
@@ -1336,11 +1917,17 @@ tern.on("widget_action", function(ev, cx)
 		local live_pane = compute_live_map(visible_rows_of(cached_recent))[key_of(s)]
 		if live_pane then
 			focus_pane(cx, live_pane)
+		elseif s.agent == "carly" then
+			open_manager(cx)
 		else
 			resume_session(cx, s)
 		end
 	elseif ev.act == "resume" then
-		resume_session(cx, s)
+		if s.agent == "carly" then
+			open_manager(cx)
+		else
+			resume_session(cx, s)
+		end
 	else
 		open_manager(cx)
 	end

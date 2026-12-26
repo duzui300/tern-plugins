@@ -20,7 +20,7 @@ A Tern plugin block that unifies Claude Code, Antigravity, Pi, omp and Carly ses
   - Transcript Markdown renders with `run = false`, so code blocks in historical transcripts cannot execute on a single click.
   - Permanent deletion runs behind a glass modal overlay that lists exact target paths, warns and guards against active or recently modified (<60 s) sessions, and removes batch targets in one `delete.js --batch` process.
 - **Quick Resume picker**: run **Quick resume agent session** (`plugin.agent-sessions.quick-resume`) from the palette to jump into live or recent sessions in under two seconds without opening the full panel.
-- **Widget bar card**: offers the `agent-sessions/recent` widget showing active/recent counts and a hover card of the latest 6 sessions with 1-click **Focus**, **Resume** or **Open** buttons.
+- **Widget bar card and interactive popup**: the `agent-sessions/recent` widget shows a strictly single-line, CJK-aware hover card grouped into **Live**, **This folder**, and **Saved** sessions (falling back to **Recent named** when fewer than three items match) while filtering out untitled and subagent kickoff noise, plus footer actions (**Browse**, **Pick**, **Full**). Clicking the widget opens an interactive floating popup (`statusbar.popover`) with instant client-side search, a **Show untitled** toggle, **Useful | Live | This Folder | Saved | All** tabs, and 1-click **Focus**, **Resume**, **TUI**, or **Open** buttons.
 - **Carly integration**: provides request context plus `recent(limit?)`, `search(query, agent?)` and `transcript(agent, path)` exports so Carly can inspect past sessions or continue a conversation via **Continue in Carly**.
 - **Zero-spawn metadata in `tern.kv`**: aliases, tags, hidden flags and preferences live in `tern.kv` without touching agent session files. Existing `tags.db` files from v0.4.x migrate automatically on first launch via `tags.js export`.
 
@@ -57,6 +57,7 @@ Requires Tern 0.9+ and Node.js 22.13+ (or 23.4+) for built-in `node:sqlite`. Wit
 ### Commands
 
 - **Agent sessions** (`plugin.agent-sessions.open`): focuses an existing `agent-sessions.manager` pane (unparking it if needed) or opens a new block seeded with the focused pane's folder.
+- **Agent sessions popup** (`plugin.agent-sessions.toggle-popup`): toggles the floating statusbar popup (`statusbar.popover`) for searching, filtering, focusing live panes, or resuming sessions without leaving your current tab.
 - **Quick resume agent session** (`plugin.agent-sessions.quick-resume`): opens a native picker over live and recent sessions for immediate Focus or Resume.
 
 ### Inside the Agent Sessions block
@@ -77,8 +78,10 @@ Carly discovers these exports via `help("plugins.agent-sessions")`:
 ## Architecture
 
 - `host.luau`: defines the `agent-sessions.manager` block, streams `scan.js --ndjson`, manages inline search, master-detail layout, safe Markdown transcripts and modal batch deletes, and persists metadata in `tern.kv`.
-- `window.luau`: registers palette commands, `tern-agent-sessions://` link routing (origin-checked, named resume tabs with missing-folder fallback, OS-aware shell quoting for copy, native rename/tag prompts, Carly handoff), debounced live-agent tracking with automatic open/finish/close sync, the `recent` widget-bar card and Carly exports.
-- `styles/sessions.css`: surface-scoped styles using Tern theme variables.
+- `window.luau`: registers palette commands (including `toggle-popup`), `tern-agent-sessions://` link routing (origin-checked, named resume tabs with missing-folder fallback, OS-aware shell quoting for copy, native rename/tag prompts, Carly handoff), debounced live-agent tracking with automatic open/finish/close sync, subagent noise filtering and CJK-aware single-line clamping, the `recent` widget-bar hover card, `statusbar.popover` popup lifecycle, and Carly exports.
+- `popup.luau`: pure `PaneUI` program for the floating widget popup with instant client-side search, **Show untitled** toggle, and prioritized **Useful | Live | This Folder | Saved | All** tabs.
+- `styles/sessions.css`: surface-scoped styles for the full manager block using Tern theme variables.
+- `styles/popup.css`: StencilKit-compatible styles for the `statusbar.popover` floating popup using Tern theme variables.
 - `scan.js`: scans the five stores, normalizes Windows drive casing, reads both head and tail for late-appended titles, caches `(mtimeMs, size)` file metadata and Antigravity summaries in `scan-cache.json`, and supports both JSON array and `--ndjson` output.
 - `transcript.js`: renders transcripts to Markdown with fence-safe truncation at 8 KB per message and a newest-turn 160 KB preview cap, inline tool-call summaries, numeric Antigravity chunk sorting and tail reading for transcripts over 8 MB.
 - `delete.js`: deletes single sessions (argv) or batch lists (`--batch` JSON stdin), cleans both Antigravity roots (`antigravity` and `antigravity-cli`), and skips `conversation_summaries` DB removal if disk deletion fails.

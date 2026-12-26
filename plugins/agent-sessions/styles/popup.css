@@ -1,0 +1,428 @@
+:scope[data-slot="statusbar.popover"] {
+	position: fixed;
+	right: 14px;
+	bottom: 38px;
+	width: 460px;
+	max-height: 540px;
+	display: flex;
+	flex-direction: column;
+	z-index: 40;
+}
+
+:scope .as-pop,
+:scope .as-pop * {
+	box-sizing: border-box;
+}
+
+:scope .as-pop button,
+:scope .as-pop input {
+	font-family: inherit;
+	margin: 0;
+}
+
+:scope .as-pop {
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	max-height: 540px;
+	background: var(--bg-6);
+	border: 1px solid var(--l2);
+	border-radius: 12px;
+	box-shadow: var(--sheet-drop);
+	backdrop-filter: var(--pop-filter);
+	overflow: hidden;
+	color: var(--t1);
+	font-size: 12px;
+}
+
+:scope .as-pop-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 10px 12px;
+	border-bottom: 1px solid var(--l1);
+	background: var(--bg-5);
+	flex-shrink: 0;
+}
+
+:scope .as-pop-head-left {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+	flex: 1 1 0;
+}
+
+:scope .as-pop-title {
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--t1);
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+:scope .as-pop-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 7px;
+	border-radius: 999px;
+	font-size: 10.5px;
+	font-weight: 500;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	max-width: 120px;
+}
+
+:scope .as-pop-badge-live {
+	background: var(--accent-tint);
+	color: var(--accent);
+	border: 1px solid var(--accent-fill);
+	flex-shrink: 0;
+}
+
+:scope .as-pop-badge-cwd {
+	background: var(--fill-2);
+	color: var(--t2);
+	border: 1px solid var(--l1);
+}
+
+:scope .is-hidden {
+	display: none;
+}
+
+:scope .as-pop-head-acts {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+}
+
+:scope .as-pop-hbtn {
+	height: 24px;
+	padding: 0 8px;
+	border-radius: 6px;
+	border: 1px solid var(--l1);
+	background: var(--fill-1);
+	color: var(--t2);
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+:scope .as-pop-hbtn:hover {
+	background: var(--fill-2);
+	border-color: var(--l2);
+	color: var(--t1);
+}
+
+:scope .as-pop-hbtn:disabled {
+	opacity: 0.55;
+	cursor: default;
+}
+
+:scope .as-pop-close {
+	width: 24px;
+	padding: 0;
+	font-size: 14px;
+	line-height: 1;
+	text-align: center;
+}
+
+:scope .as-pop-controls {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 12px 6px;
+	flex-shrink: 0;
+}
+
+:scope .as-pop-search {
+	flex: 1 1 0;
+	min-width: 0;
+	height: 28px;
+	padding: 0 9px;
+	border-radius: 6px;
+	border: 1px solid var(--l2);
+	background: var(--bg-5);
+	color: var(--t1);
+	font-size: 12px;
+	outline: none;
+}
+
+:scope .as-pop-search:focus {
+	border-color: var(--accent);
+	background: var(--bg-6);
+}
+
+:scope .as-pop-toggle {
+	height: 28px;
+	padding: 0 9px;
+	border-radius: 6px;
+	border: 1px solid var(--l2);
+	background: var(--fill-1);
+	color: var(--t2);
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+:scope .as-pop-toggle:hover {
+	background: var(--fill-2);
+	color: var(--t1);
+}
+
+:scope .as-pop-toggle.is-on {
+	background: var(--accent-tint);
+	border-color: var(--accent-fill);
+	color: var(--accent);
+}
+
+:scope .as-pop-tabs {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 0 12px 8px;
+	border-bottom: 1px solid var(--l1);
+	flex-shrink: 0;
+}
+
+:scope .as-pop-tab {
+	height: 24px;
+	padding: 0 9px;
+	border-radius: 6px;
+	border: 1px solid transparent;
+	background: transparent;
+	color: var(--t2);
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+:scope .as-pop-tab:hover {
+	background: var(--fill-1);
+	color: var(--t1);
+}
+
+:scope .as-pop-tab.is-active {
+	background: var(--accent-tint);
+	border-color: var(--accent-fill);
+	color: var(--accent);
+}
+
+:scope .as-pop-list {
+	flex: 1 1 auto;
+	min-height: 120px;
+	max-height: 380px;
+	overflow-y: auto;
+	padding: 6px 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+:scope .as-pop-sec {
+	padding: 6px 8px 2px;
+	font-size: 10px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--t3);
+}
+
+:scope .as-pop-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 7px 9px;
+	border-radius: 7px;
+	border: 1px solid transparent;
+	flex-shrink: 0;
+}
+
+:scope .as-pop-row:hover {
+	background: var(--fill-1);
+	border-color: var(--l1);
+}
+
+:scope .as-pop-row.is-live {
+	background: var(--fill-1);
+	border-color: var(--l1);
+}
+
+:scope .as-pop-row.is-live:hover {
+	background: var(--fill-2);
+	border-color: var(--l2);
+}
+
+:scope .as-pop-row-main {
+	flex: 1 1 0;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+:scope .as-pop-row-top {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+:scope .as-pop-chip {
+	display: inline-flex;
+	align-items: center;
+	height: 17px;
+	padding: 0 6px;
+	border-radius: 4px;
+	background: var(--fill-2);
+	border: 1px solid var(--l1);
+	color: var(--t2);
+	font-size: 10px;
+	font-weight: 600;
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+:scope .as-pop-chip[data-agent="claude"] {
+	color: var(--warn);
+}
+
+:scope .as-pop-chip[data-agent="antigravity"] {
+	color: var(--accent);
+}
+
+:scope .as-pop-chip[data-agent="omp"] {
+	color: var(--ok);
+}
+
+:scope .as-pop-chip[data-agent="carly"] {
+	color: var(--t1);
+}
+
+:scope .as-pop-dot {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	background: var(--ok);
+	flex-shrink: 0;
+}
+
+:scope .as-pop-dot[data-state="working"] {
+	background: var(--accent);
+}
+
+:scope .as-pop-row-title {
+	flex: 1 1 0;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 12.5px;
+	font-weight: 500;
+	color: var(--t1);
+}
+
+:scope .as-pop-row-sub {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 11px;
+	color: var(--t3);
+}
+
+:scope .as-pop-row-acts {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+}
+
+:scope .as-pop-btn {
+	height: 24px;
+	padding: 0 9px;
+	border-radius: 5px;
+	border: 1px solid var(--l2);
+	background: var(--fill-2);
+	color: var(--t1);
+	font-size: 11px;
+	font-weight: 500;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+:scope .as-pop-btn:hover {
+	background: var(--fill-3);
+	border-color: var(--l3);
+}
+
+:scope .as-pop-btn-primary {
+	background: var(--fill-2);
+	border-color: var(--l2);
+	color: var(--t1);
+}
+
+:scope .as-pop-btn-primary:hover {
+	background: var(--accent-tint);
+	border-color: var(--accent-fill);
+	color: var(--accent);
+}
+
+:scope .as-pop-btn-accent {
+	background: var(--accent-tint);
+	border-color: var(--accent-fill);
+	color: var(--accent);
+}
+
+:scope .as-pop-btn-accent:hover {
+	background: var(--accent-fill);
+	color: var(--t1);
+}
+
+:scope .as-pop-btn-tui {
+	padding: 0 6px;
+	background: var(--fill-1);
+	border-color: var(--l1);
+	color: var(--t2);
+	font-size: 10.5px;
+}
+
+:scope .as-pop-btn-tui:hover {
+	background: var(--fill-2);
+	border-color: var(--l2);
+	color: var(--t1);
+}
+
+:scope .as-pop-empty {
+	padding: 36px 16px;
+	text-align: center;
+	color: var(--t3);
+	font-size: 12px;
+}
+
+:scope .as-pop-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 6px 12px;
+	border-top: 1px solid var(--l1);
+	background: var(--bg-5);
+	font-size: 11px;
+	color: var(--t3);
+	flex-shrink: 0;
+}
+
+:scope .as-pop-foot-stat {
+	white-space: nowrap;
+}
+
+:scope .as-pop-foot-hint {
+	white-space: nowrap;
+}
