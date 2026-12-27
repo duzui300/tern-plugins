@@ -5,6 +5,11 @@ local LINK_PREFIX = "tern-agent-sessions://"
 local SAFE_ID = "^[%w_][%w%-_%.]*$"
 local RECENT_CACHE_MAX = 80
 local POPUP_ID = "agent-sessions-popup"
+local IS_WINDOWS = tern.runtime.os == "windows"
+local PATH_SEP = if IS_WINDOWS then "\\" else "/"
+local WIDGET_VIEW_CACHE_MAX = 32
+local WIDGET_SAVED_PREBUILT_MAX = 5
+local WIDGET_FALLBACK_PREBUILT_MAX = 5
 
 local AGENT_LABEL = {
 	claude = "Claude",
@@ -14,13 +19,32 @@ local AGENT_LABEL = {
 	carly = "Carly",
 }
 
+type PrebuiltSessionRow = {
+	key: string,
+	cwd_key: string,
+	row: WidgetCardRow,
+}
+
+type WidgetIndex = {
+	live_count: number,
+	live_rows: { WidgetCardRow },
+	live_keys: { [string]: boolean },
+	useful_entries: { PrebuiltSessionRow },
+	useful_count: number,
+	saved_entries: { PrebuiltSessionRow },
+	fallback_entries: { PrebuiltSessionRow },
+	footer_row: WidgetCardRow,
+	views_by_cwd: { [string]: WidgetView },
+	views_count: number,
+}
+
 local cached_recent: { any } = {}
 local cached_aliases_tags: { [string]: any } = {}
 local cached_live: { [string]: any } = {}
 local cached_hidden: { [string]: boolean } = {}
 local cached_live_sig: string? = nil
-local last_kv_reload_ms = 0
 local last_focused_cwd = ""
+local last_focused_was_manager = false
 local unloaded = false
 local window_started = false
 local sync_timer: TimerHandle? = nil
@@ -29,6 +53,8 @@ local followup_live_timer: TimerHandle? = nil
 local reload_timer: TimerHandle? = nil
 local popup_open = false
 local widget_row_key_fallbacks: { [string]: string } = {}
+local rebuild_widget_index: () -> ()
+local live_snapshot_signature: (snap: { [string]: any }) -> string
 
 local function trim(s: string?): string
 	return (s or ""):match("^%s*(.-)%s*$") or ""
@@ -46,7 +72,7 @@ local function normalize_path(p: string?): string
 		end
 		return drive:upper() .. ":" .. rest
 	end
-	if tern.runtime.os == "windows" then
+	if IS_WINDOWS then
 		s = s:gsub("/", "\\")
 		while #s > 1 and s:sub(-1) == "\\" and s:sub(-2) ~= ":\\" do
 			s = s:sub(1, -2)
@@ -61,7 +87,7 @@ end
 
 local function path_key(p: string?): string
 	local norm = normalize_path(p)
-	if tern.runtime.os == "windows" then
+	if IS_WINDOWS then
 		return norm:lower()
 	end
 	return norm
@@ -147,6 +173,8 @@ local function home_dir(): string
 	return tern.getenv("USERPROFILE") or tern.getenv("HOME") or ""
 end
 
+local HOME_KEY = path_key(home_dir())
+
 local function agent_icon(a: string): string
 	if a == "claude" then return "app-claude" end
 	if a == "pi" then return "pi-mark" end
@@ -175,7 +203,8 @@ local function reload_caches()
 	cached_aliases_tags = kv_table("aliases_tags")
 	cached_live = kv_table("live_agents")
 	cached_hidden = kv_table("hidden")
-	last_kv_reload_ms = tern.now()
+	cached_live_sig = live_snapshot_signature(cached_live)
+	rebuild_widget_index()
 end
 
 local function is_hidden(s: any): boolean
@@ -250,21 +279,19 @@ local function is_same_or_nested_folder(session_cwd_key: string, target_cwd_key:
 	if session_cwd_key == target_cwd_key then
 		return true, true
 	end
-	local sep = if tern.runtime.os == "windows" then "\\" else "/"
-	local home_key = path_key(home_dir())
-	if session_cwd_key == home_key or target_cwd_key == home_key then
+	if session_cwd_key == HOME_KEY or target_cwd_key == HOME_KEY then
 		return false, false
 	end
 	if math.min(#session_cwd_key, #target_cwd_key) < 6 then
 		return false, false
 	end
 	if session_cwd_key:sub(1, #target_cwd_key) == target_cwd_key
-		and session_cwd_key:sub(#target_cwd_key + 1, #target_cwd_key + 1) == sep
+		and session_cwd_key:sub(#target_cwd_key + 1, #target_cwd_key + 1) == PATH_SEP
 	then
 		return true, false
 	end
 	if target_cwd_key:sub(1, #session_cwd_key) == session_cwd_key
-		and target_cwd_key:sub(#session_cwd_key + 1, #session_cwd_key + 1) == sep
+		and target_cwd_key:sub(#session_cwd_key + 1, #session_cwd_key + 1) == PATH_SEP
 	then
 		return true, false
 	end
@@ -333,6 +360,7 @@ local function persist_recent(rows: { any }, limit: number?): { any }
 	cached_recent = top
 	pcall(tern.kv.set, "recent_sessions", tern.json.array(top))
 	pcall(tern.kv.set, "recent_at", os.time())
+	rebuild_widget_index()
 	return top
 end
 
@@ -847,7 +875,7 @@ local function handoff_to_carly(cx: WindowCx, s: any)
 	cx:ask_carly(table.concat(lines, "\n"))
 end
 
-local function live_snapshot_signature(snap: { [string]: any }): string
+live_snapshot_signature = function(snap: { [string]: any }): string
 	local keys: { string } = {}
 	for k in pairs(snap) do
 		keys[#keys + 1] = k
@@ -999,6 +1027,7 @@ sync_live_agents_now = function(cx: WindowCx)
 	end
 	if sig ~= cached_live_sig then
 		cached_live_sig = sig
+		rebuild_widget_index()
 		tern.chrome.refresh()
 		notify_manager_blocks(cx, "live-sync")
 		update_popup_if_open(cx)
@@ -1212,6 +1241,7 @@ tern.route.link(function(link, cx)
 			end
 			pcall(tern.kv.set, "aliases_tags", latest)
 			cached_aliases_tags = latest
+			rebuild_widget_index()
 			notify_manager_blocks(cx2, "kv-sync")
 			update_popup_if_open(cx2)
 			tern.chrome.refresh()
@@ -1250,6 +1280,7 @@ tern.route.link(function(link, cx)
 			end
 			pcall(tern.kv.set, "aliases_tags", latest)
 			cached_aliases_tags = latest
+			rebuild_widget_index()
 			notify_manager_blocks(cx2, "kv-sync")
 			update_popup_if_open(cx2)
 			tern.chrome.refresh()
@@ -1555,6 +1586,11 @@ tern.on("window_start", function(cx)
 		pcall(function() reload_timer:cancel() end)
 		reload_timer = nil
 	end
+	local fid = cx.session:focused()
+	if fid then
+		local finfo = cx.session:pane(fid)
+		last_focused_was_manager = finfo ~= nil and finfo.block == BLOCK_KIND
+	end
 	reload_caches()
 	sync_live_agents_now(cx)
 	tern.chrome.refresh()
@@ -1625,7 +1661,13 @@ tern.on("pane_created", function(_ev: PaneLifecycleEvent, _cx: WindowCx)
 	schedule_followup_live_sync()
 end)
 
-tern.on("pane_closed", function(_ev: PaneLifecycleEvent, _cx: WindowCx)
+tern.on("pane_closed", function(_ev: PaneLifecycleEvent, cx: WindowCx)
+	local fid = cx.session:focused()
+	local finfo = if fid then cx.session:pane(fid) else nil
+	last_focused_was_manager = finfo ~= nil and finfo.block == BLOCK_KIND
+	reload_caches()
+	tern.chrome.refresh()
+	update_popup_if_open(cx)
 	schedule_live_sync()
 	schedule_recent_refresh(1800)
 end)
@@ -1645,20 +1687,183 @@ end)
 
 tern.on("focus", function(ev, cx)
 	local info = cx.session:pane(ev.pane)
-	if info then
-		if info.block == BLOCK_KIND then
-			reload_caches()
-			tern.chrome.refresh()
-			update_popup_if_open(cx)
-		elseif info.cwd and info.cwd ~= "" then
-			local norm = normalize_path(info.cwd)
-			if norm ~= last_focused_cwd then
-				last_focused_cwd = norm
-				update_popup_if_open(cx)
+	local is_manager = info ~= nil and info.block == BLOCK_KIND
+	local left_manager = last_focused_was_manager and not is_manager
+	last_focused_was_manager = is_manager
+
+	local cwd_changed = false
+	if info and not is_manager and info.cwd and info.cwd ~= "" then
+		local norm = normalize_path(info.cwd)
+		if norm ~= last_focused_cwd then
+			last_focused_cwd = norm
+			cwd_changed = true
+		end
+	end
+
+	if is_manager or left_manager then
+		reload_caches()
+		tern.chrome.refresh()
+		update_popup_if_open(cx)
+	elseif cwd_changed then
+		update_popup_if_open(cx)
+	end
+end)
+
+local function make_footer_row(useful_count: number, live_count: number): WidgetCardRow
+	local footer_summary = if useful_count > 0
+		then tostring(useful_count) .. " named"
+		elseif live_count > 0 then tostring(live_count) .. " live"
+		else "No sessions"
+	return {
+		id = "footer",
+		text = clamp_visual(footer_summary, 16),
+		tone = "muted",
+		actions = {
+			{ id = "popup", label = "Browse" },
+			{ id = "pick", label = "Pick" },
+			{ id = "open", label = "Full" },
+		},
+	}
+end
+
+local widget_index: WidgetIndex = {
+	live_count = 0,
+	live_rows = {},
+	live_keys = {},
+	useful_entries = {},
+	useful_count = 0,
+	saved_entries = {},
+	fallback_entries = {},
+	footer_row = make_footer_row(0, 0),
+	views_by_cwd = {},
+	views_count = 0,
+}
+
+rebuild_widget_index = function()
+	local visible_recent = visible_rows_of(cached_recent)
+	local useful = useful_rows_of(cached_recent)
+	local live_map = compute_live_map(visible_recent)
+	local live_entries = sorted_live_entries()
+
+	local pane_to_session: { [number]: any } = {}
+	for _, s in ipairs(visible_recent) do
+		local p = live_map[key_of(s)]
+		if p and not pane_to_session[p] then
+			pane_to_session[p] = s
+		end
+	end
+
+	local live_keys: { [string]: boolean } = {}
+	for k in pairs(live_map) do
+		live_keys[k] = true
+	end
+
+	local live_rows: { WidgetCardRow } = {}
+	if #live_entries > 0 then
+		live_rows[#live_rows + 1] = {
+			heading = true,
+			text = "Live",
+			label = tostring(#live_entries),
+		}
+		local live_limit = math.min(#live_entries, 4)
+		for i = 1, live_limit do
+			local info = live_entries[i]
+			local ag = program_to_agent(info.program, info.command) or info.program or "agent"
+			local matched_session = pane_to_session[info.pane]
+			local base_text: string
+			if matched_session and is_saved_session(matched_session) then
+				base_text = display_title_of(matched_session)
+			elseif short_cwd(info.cwd) ~= "" then
+				base_text = short_cwd(info.cwd)
+			elseif matched_session and not is_noise_session(matched_session) then
+				base_text = display_title_of(matched_session)
+			elseif single_line(info.title) ~= "" then
+				base_text = single_line(info.title)
+			else
+				base_text = "pane #" .. tostring(info.pane)
+			end
+			local text_val: string
+			if info.state == "working" and visual_width(base_text) + 6 <= 18 then
+				text_val = single_line(base_text) .. " · run"
+			else
+				text_val = clamp_visual(base_text, 18)
+			end
+			live_rows[#live_rows + 1] = {
+				id = "live:" .. tostring(info.pane),
+				label = clamp_visual(AGENT_LABEL[ag] or ag, 6),
+				text = text_val,
+				tone = if info.state == "working" then "accent" else "muted",
+				actions = { { id = "focus", label = "Focus" } },
+			}
+		end
+	end
+
+	local next_fallbacks: { [string]: string } = {}
+	local fallback_seq = 0
+	local function card_session_id(k: string): string
+		local full = "k:" .. k
+		if #full <= 64 then
+			return full
+		end
+		fallback_seq += 1
+		local short_id = "x:" .. tostring(fallback_seq)
+		next_fallbacks[short_id] = k
+		return short_id
+	end
+
+	local function make_session_row(s: any, k: string): WidgetCardRow
+		local is_carly = s.agent == "carly"
+		return {
+			id = card_session_id(k),
+			label = clamp_visual(AGENT_LABEL[s.agent] or s.agent or "Agent", 6),
+			text = clamp_visual(display_title_of(s), 18),
+			actions = {
+				{
+					id = if is_carly then "open" else "resume",
+					label = if is_carly then "Open" else "Resume",
+				},
+			},
+		}
+	end
+
+	local useful_entries: { PrebuiltSessionRow } = {}
+	local saved_entries: { PrebuiltSessionRow } = {}
+	local fallback_entries: { PrebuiltSessionRow } = {}
+
+	for _, s in ipairs(useful) do
+		local k = key_of(s)
+		local entry: PrebuiltSessionRow = {
+			key = k,
+			cwd_key = path_key(s.cwd),
+			row = make_session_row(s, k),
+		}
+		useful_entries[#useful_entries + 1] = entry
+		if not live_keys[k] then
+			if #saved_entries < WIDGET_SAVED_PREBUILT_MAX and is_saved_session(s) then
+				saved_entries[#saved_entries + 1] = entry
+			end
+			if #fallback_entries < WIDGET_FALLBACK_PREBUILT_MAX then
+				fallback_entries[#fallback_entries + 1] = entry
 			end
 		end
 	end
-end)
+
+	widget_row_key_fallbacks = next_fallbacks
+	widget_index = {
+		live_count = #live_entries,
+		live_rows = live_rows,
+		live_keys = live_keys,
+		useful_entries = useful_entries,
+		useful_count = #useful_entries,
+		saved_entries = saved_entries,
+		fallback_entries = fallback_entries,
+		footer_row = make_footer_row(#useful_entries, #live_entries),
+		views_by_cwd = {},
+		views_count = 0,
+	}
+end
+
+rebuild_widget_index()
 
 tern.chrome.widget("recent", {
 	name = "Agent Sessions",
@@ -1666,148 +1871,72 @@ tern.chrome.widget("recent", {
 	icon = "history",
 	styles = { "text" },
 	render = function(pane: StatusPaneInfo?): WidgetView?
-		if last_kv_reload_ms == 0 or (tern.now() - last_kv_reload_ms) >= 5000 then
-			reload_caches()
-		end
-
 		local cur_cwd = if pane and type(pane.cwd) == "string" and pane.cwd ~= ""
 			then normalize_path(pane.cwd)
 			else last_focused_cwd
-		local cur_cwd_key = path_key(cur_cwd)
+		local cur_cwd_key = if IS_WINDOWS then cur_cwd:lower() else cur_cwd
 
-		local visible_recent = visible_rows_of(cached_recent)
-		local useful = useful_rows_of(cached_recent)
-		local live_map = compute_live_map(visible_recent)
-		local live_entries = sorted_live_entries()
-
-		local pane_to_session: { [number]: any } = {}
-		for _, s in ipairs(visible_recent) do
-			local p = live_map[key_of(s)]
-			if p and not pane_to_session[p] then
-				pane_to_session[p] = s
-			end
-		end
-
-		widget_row_key_fallbacks = {}
-		local fallback_seq = 0
-		local function card_session_id(k: string): string
-			local full = "k:" .. k
-			if #full <= 64 then
-				return full
-			end
-			fallback_seq += 1
-			local short_id = "x:" .. tostring(fallback_seq)
-			widget_row_key_fallbacks[short_id] = k
-			return short_id
-		end
-
-		local function make_session_row(s: any): WidgetCardRow
-			local is_carly = s.agent == "carly"
-			return {
-				id = card_session_id(key_of(s)),
-				label = clamp_visual(AGENT_LABEL[s.agent] or s.agent or "Agent", 6),
-				text = clamp_visual(display_title_of(s), 18),
-				actions = {
-					{
-						id = if is_carly then "open" else "resume",
-						label = if is_carly then "Open" else "Resume",
-					},
-				},
-			}
+		local cached_view = widget_index.views_by_cwd[cur_cwd_key]
+		if cached_view then
+			return cached_view
 		end
 
 		local card: { WidgetCardRow } = {}
+		for _, r in ipairs(widget_index.live_rows) do
+			card[#card + 1] = r
+		end
+
 		local shown_keys: { [string]: boolean } = {}
-		local content_rows = 0
-
-		for k in pairs(live_map) do
-			shown_keys[k] = true
-		end
-
-		if #live_entries > 0 then
-			card[#card + 1] = {
-				heading = true,
-				text = "Live",
-				label = tostring(#live_entries),
-			}
-			local live_limit = math.min(#live_entries, 4)
-			for i = 1, live_limit do
-				local info = live_entries[i]
-				local ag = program_to_agent(info.program, info.command) or info.program or "agent"
-				local matched_session = pane_to_session[info.pane]
-				local base_text: string
-				if matched_session and is_saved_session(matched_session) then
-					base_text = display_title_of(matched_session)
-				elseif short_cwd(info.cwd) ~= "" then
-					base_text = short_cwd(info.cwd)
-				elseif matched_session and not is_noise_session(matched_session) then
-					base_text = display_title_of(matched_session)
-				elseif single_line(info.title) ~= "" then
-					base_text = single_line(info.title)
-				else
-					base_text = "pane #" .. tostring(info.pane)
-				end
-				local text_val: string
-				if info.state == "working" and visual_width(base_text) + 6 <= 18 then
-					text_val = single_line(base_text) .. " · run"
-				else
-					text_val = clamp_visual(base_text, 18)
-				end
-				card[#card + 1] = {
-					id = "live:" .. tostring(info.pane),
-					label = clamp_visual(AGENT_LABEL[ag] or ag, 6),
-					text = text_val,
-					tone = if info.state == "working" then "accent" else "muted",
-					actions = { { id = "focus", label = "Focus" } },
-				}
-				content_rows += 1
-			end
-		end
+		local content_rows = math.min(widget_index.live_count, 4)
 
 		local folder_count = 0
 		if cur_cwd_key ~= "" then
-			local exact_rows: { any } = {}
-			local nested_rows: { any } = {}
-			for _, s in ipairs(useful) do
-				local matched, exact = is_same_or_nested_folder(path_key(s.cwd), cur_cwd_key)
+			local exact_rows: { PrebuiltSessionRow } = {}
+			local nested_rows: { PrebuiltSessionRow } = {}
+			for _, entry in ipairs(widget_index.useful_entries) do
+				local matched, exact = is_same_or_nested_folder(entry.cwd_key, cur_cwd_key)
 				if matched then
 					folder_count += 1
-					if not shown_keys[key_of(s)] then
+					if not widget_index.live_keys[entry.key] then
 						if exact then
-							exact_rows[#exact_rows + 1] = s
-						else
-							nested_rows[#nested_rows + 1] = s
+							if #exact_rows < 3 then
+								exact_rows[#exact_rows + 1] = entry
+							end
+						elseif #nested_rows < 3 then
+							nested_rows[#nested_rows + 1] = entry
 						end
 					end
 				end
 			end
-			local folder_rows: { any } = {}
-			for _, s in ipairs(exact_rows) do
+
+			local folder_rows: { PrebuiltSessionRow } = {}
+			for _, entry in ipairs(exact_rows) do
 				if #folder_rows >= 3 then break end
-				folder_rows[#folder_rows + 1] = s
+				folder_rows[#folder_rows + 1] = entry
 			end
-			for _, s in ipairs(nested_rows) do
+			for _, entry in ipairs(nested_rows) do
 				if #folder_rows >= 3 then break end
-				folder_rows[#folder_rows + 1] = s
+				folder_rows[#folder_rows + 1] = entry
 			end
+
 			if #folder_rows > 0 then
 				card[#card + 1] = {
 					heading = true,
 					text = "This folder",
 					label = clamp_visual(short_cwd(cur_cwd), 14),
 				}
-				for _, s in ipairs(folder_rows) do
-					shown_keys[key_of(s)] = true
-					card[#card + 1] = make_session_row(s)
+				for _, entry in ipairs(folder_rows) do
+					shown_keys[entry.key] = true
+					card[#card + 1] = entry.row
 					content_rows += 1
 				end
 			end
 		end
 
-		local saved_rows: { any } = {}
-		for _, s in ipairs(visible_recent) do
-			if is_saved_session(s) and not shown_keys[key_of(s)] then
-				saved_rows[#saved_rows + 1] = s
+		local saved_rows: { PrebuiltSessionRow } = {}
+		for _, entry in ipairs(widget_index.saved_entries) do
+			if not shown_keys[entry.key] then
+				saved_rows[#saved_rows + 1] = entry
 				if #saved_rows >= 2 then break end
 			end
 		end
@@ -1816,19 +1945,19 @@ tern.chrome.widget("recent", {
 				heading = true,
 				text = "Saved",
 			}
-			for _, s in ipairs(saved_rows) do
-				shown_keys[key_of(s)] = true
-				card[#card + 1] = make_session_row(s)
+			for _, entry in ipairs(saved_rows) do
+				shown_keys[entry.key] = true
+				card[#card + 1] = entry.row
 				content_rows += 1
 			end
 		end
 
 		if content_rows < 3 then
 			local need = 3 - content_rows
-			local fallback_rows: { any } = {}
-			for _, s in ipairs(useful) do
-				if not shown_keys[key_of(s)] then
-					fallback_rows[#fallback_rows + 1] = s
+			local fallback_rows: { PrebuiltSessionRow } = {}
+			for _, entry in ipairs(widget_index.fallback_entries) do
+				if not shown_keys[entry.key] then
+					fallback_rows[#fallback_rows + 1] = entry
 					if #fallback_rows >= need then break end
 				end
 			end
@@ -1837,55 +1966,50 @@ tern.chrome.widget("recent", {
 					heading = true,
 					text = "Recent named",
 				}
-				for _, s in ipairs(fallback_rows) do
-					shown_keys[key_of(s)] = true
-					card[#card + 1] = make_session_row(s)
+				for _, entry in ipairs(fallback_rows) do
+					shown_keys[entry.key] = true
+					card[#card + 1] = entry.row
 					content_rows += 1
 				end
 			end
 		end
 
-		local footer_summary = if #useful > 0
-			then tostring(#useful) .. " named"
-			elseif #live_entries > 0 then tostring(#live_entries) .. " live"
-			else "No sessions"
+		card[#card + 1] = widget_index.footer_row
 
-		card[#card + 1] = {
-			id = "footer",
-			text = clamp_visual(footer_summary, 16),
-			tone = "muted",
-			actions = {
-				{ id = "popup", label = "Browse" },
-				{ id = "pick", label = "Pick" },
-				{ id = "open", label = "Full" },
-			},
-		}
-
-		local active = #live_entries
+		local active = widget_index.live_count
 		local pill_text: string
 		if active > 0 then
 			pill_text = tostring(active) .. " live"
 		elseif folder_count > 0 then
 			pill_text = tostring(folder_count) .. " here"
-		elseif #useful > 0 then
-			pill_text = tostring(#useful) .. " sessions"
+		elseif widget_index.useful_count > 0 then
+			pill_text = tostring(widget_index.useful_count) .. " sessions"
 		else
 			pill_text = "Sessions"
 		end
 
-		return {
+		local view: WidgetView = {
 			text = pill_text,
 			tone = if active > 0 then "accent" else nil,
 			command = "plugin.agent-sessions.toggle-popup",
 			card = card,
 		}
+
+		if widget_index.views_count >= WIDGET_VIEW_CACHE_MAX then
+			widget_index.views_by_cwd = {}
+			widget_index.views_count = 0
+		end
+		widget_index.views_by_cwd[cur_cwd_key] = view
+		widget_index.views_count += 1
+		return view
 	end,
 })
 
 tern.on("widget_action", function(ev, cx)
 	if ev.widget ~= "recent" then return false end
-	reload_caches()
 	local row = ev.row or ""
+	local fallback_key = widget_row_key_fallbacks[row]
+	reload_caches()
 
 	if row == "footer" then
 		if ev.act == "popup" then
@@ -1907,7 +2031,7 @@ tern.on("widget_action", function(ev, cx)
 		return true
 	end
 
-	local target_key = row:match("^k:(.+)$") or widget_row_key_fallbacks[row]
+	local target_key = row:match("^k:(.+)$") or fallback_key
 	local s = if target_key then find_session_by_key(target_key) else nil
 	if not s then
 		open_manager(cx)
